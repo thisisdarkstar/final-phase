@@ -2,3 +2,6 @@ node_modules/
 .final-phase-lite/
 .DS_Store
 full-version
+.agents/
+skills-lock.json
+PROMPT.md
