@@ -29,7 +29,8 @@ import { startRender, SFX_PRESETS } from "./lib/render.mjs";
 import { runChecks } from "./lib/checks.mjs";
 import { extractCandidateFrames, listThumbs, saveThumb } from "./lib/thumbs.mjs";
 import { listDocs, saveDoc, deleteDoc } from "./lib/studio.mjs";
-import { listAudio, saveAudioFile, generateLocalTts } from "./lib/audio.mjs";
+import { listAudio, saveAudioFile, generateLocalTts, importAudioFromUrl, searchMyInstants } from "./lib/audio.mjs";
+import { createStarterOverlay, importOverlayFromUrl, listOverlays, saveOverlayFile, searchMemesAndGifs, STARTER_MEME_OVERLAYS } from "./lib/overlays.mjs";
 import { createAutopilot, scanWatchFolder } from "./lib/autopilot.mjs";
 import { listKits, saveCustomKit, applyKitToProject, loadExternalCatalog, EXT_PREVIEWS_DIR } from "./lib/kits.mjs";
 import { loadSoundLibrary, resolveSoundFile, findPackRoot } from "./lib/sounds.mjs";
@@ -559,6 +560,8 @@ async function handle(req, res) {
       scripts: await listDocs(ROOT, "scripts"),
       research: await listDocs(ROOT, "research"),
       audioFiles: await listAudio(ROOT),
+      overlayFiles: await listOverlays(ROOT),
+      starterOverlays: STARTER_MEME_OVERLAYS,
       autopilot: autopilot.state(),
       kits: await listKits(ROOT),
       externalStyles: loadExternalCatalog(),
@@ -761,6 +764,39 @@ async function handle(req, res) {
     const list = await listAudio(ROOT);
     broadcast("audio", list);
     return send(res, 200, { ok: true, saved, audioFiles: list });
+  }
+  if (p === "/api/audio/import-url") {
+    const saved = await importAudioFromUrl(ROOT, body.url, body.label);
+    const list = await listAudio(ROOT);
+    broadcast("audio", list);
+    return send(res, 200, { ok: true, saved, audioFiles: list });
+  }
+  if (p === "/api/audio/myinstants") {
+    const items = await searchMyInstants(body.query);
+    return send(res, 200, { ok: true, items });
+  }
+  if (p === "/api/overlays/upload") {
+    const saved = await saveOverlayFile(ROOT, body.filename, body.dataUrl);
+    if (!saved) return send(res, 400, { error: "Invalid overlay image/GIF." });
+    const list = await listOverlays(ROOT);
+    broadcast("overlays", list);
+    return send(res, 200, { ok: true, saved, overlayFiles: list });
+  }
+  if (p === "/api/overlays/import-url") {
+    const saved = await importOverlayFromUrl(ROOT, body.url, body.label);
+    const list = await listOverlays(ROOT);
+    broadcast("overlays", list);
+    return send(res, 200, { ok: true, saved, overlayFiles: list });
+  }
+  if (p === "/api/overlays/starter") {
+    const saved = await createStarterOverlay(ROOT, body.id);
+    const list = await listOverlays(ROOT);
+    broadcast("overlays", list);
+    return send(res, 200, { ok: true, saved, overlayFiles: list });
+  }
+  if (p === "/api/overlays/search") {
+    const items = await searchMemesAndGifs({ query: body.query, tag: body.tag, giphyKey: body.giphyKey });
+    return send(res, 200, { ok: true, items });
   }
   if (p === "/api/autopilot/scan") {
     return send(res, 200, { ok: true, files: await scanWatchFolder(String(body.folder || ROOT)) });

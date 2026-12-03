@@ -52,7 +52,7 @@ const S = {
   expanded: new Set(),
   settings: { agent: "claude", model: null, models: [], agents: {} },
   edl: null, edlVersions: [], analysis: null, sfxPresets: [], render: { active: false, pct: 0, stage: "" },
-  thumbs: [], scripts: [], research: [], audioFiles: [], projectOverlays: [], projectAudio: [], kits: [], externalStyles: [], autopilot: { running: false, queue: [] },
+  thumbs: [], scripts: [], research: [], audioFiles: [], overlayFiles: [], starterOverlays: [], projectOverlays: [], projectAudio: [], kits: [], externalStyles: [], autopilot: { running: false, queue: [] },
   rangeIn: null, rangeOut: null, edlPreview: true, handEdit: false,
   tool: "circle", snap: true, loop: false, rate: 1,
 };
@@ -1382,7 +1382,7 @@ $("tlZoom").addEventListener("input", (e) => {
 });
 
 // ---- Studio navigation: rail, tabs, styles presets, assets, versions, quick chips ----
-const FULL_VIEWS = ["styles", "thumbs", "scripts", "research", "voice", "autopilot"];
+const FULL_VIEWS = ["styles", "thumbs", "scripts", "research", "voice", "overlays", "autopilot"];
 let activeRail = "activity";
 function setMainView(view) {
   document.querySelectorAll("#modeTabs .mode-tab").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
@@ -1393,6 +1393,8 @@ function setMainView(view) {
   $("scriptsView").hidden = view !== "scripts";
   $("researchView").hidden = view !== "research";
   $("voiceView").hidden = view !== "voice";
+  $("overlaysView").hidden = view !== "overlays";
+  if (view === "overlays" && !$("ovlSearchResults")?.children.length) void runOverlaySearch();
   $("autopilotView").hidden = view !== "autopilot";
   if (isFull) {
     document.querySelectorAll(".rail-btn").forEach((b) => b.classList.toggle("active", b.dataset.rail === view));
@@ -1601,6 +1603,10 @@ async function load() {
   S.scripts = st.scripts ?? S.scripts;
   S.research = st.research ?? S.research;
   S.audioFiles = st.audioFiles ?? S.audioFiles;
+  S.overlayFiles = st.overlayFiles ?? S.overlayFiles;
+  S.starterOverlays = st.starterOverlays ?? S.starterOverlays;
+  S.projectOverlays = st.overlays ?? S.projectOverlays;
+  S.projectAudio = st.audio ?? S.projectAudio;
   S.kits = st.kits ?? S.kits;
   S.autopilot = st.autopilot ?? S.autopilot;
   S.history = st.history ?? { canUndo: false, canRedo: false };
@@ -1608,6 +1614,7 @@ async function load() {
   renderThumbsUi();
   renderStudioDocs();
   renderAudioLib();
+  renderOverlaysView();
   renderKits();
   renderAutopilot();
   renderInlineWipe();
@@ -1724,6 +1731,10 @@ function connect() {
   es.addEventListener("audio", (m) => {
     S.audioFiles = JSON.parse(m.data);
     renderAudioLib();
+  });
+  es.addEventListener("overlays", (m) => {
+    S.overlayFiles = JSON.parse(m.data);
+    renderOverlaysView();
   });
   es.addEventListener("kits", (m) => {
     S.kits = JSON.parse(m.data);
@@ -2114,8 +2125,95 @@ $("audioUploadInput").addEventListener("change", (e) => {
   };
   r.readAsDataURL(f);
 });
+$("audioUrlBtn")?.addEventListener("click", async () => {
+  const url = ($("audioUrlInput")?.value || "").trim();
+  if (!url) return toast("Paste a direct audio URL first.", null, null, 2500);
+  $("audioUrlBtn").disabled = true;
+  try {
+    const res = await api("/api/audio/import-url", { url });
+    if (res.error) return toast(res.error, null, null, 3500);
+    $("audioUrlInput").value = "";
+    toast(`Imported: ${res.saved?.name || "audio"}`, null, null, 3500);
+  } finally {
+    $("audioUrlBtn").disabled = false;
+  }
+});
+let miPreviewAudio = null;
+async function runMyInstantsSearch() {
+  const btn = $("miSearchBtn");
+  const box = $("miResults");
+  if (!box) return;
+  const query = ($("miSearchInput")?.value || "").trim();
+  if (btn) btn.disabled = true;
+  box.innerHTML = `<div class="empty-msg">Searching Myinstants…</div>`;
+  try {
+    const res = await api("/api/audio/myinstants", { query });
+    if (res.error) {
+      box.innerHTML = `<div class="empty-msg">${esc(res.error)}</div>`;
+      return;
+    }
+    const items = res.items ?? [];
+    box.innerHTML = items.length
+      ? items
+          .map(
+            (it, i) => `<div class="audio-row">
+              <span><b>${esc(it.title)}</b></span>
+              <div class="sv-actions">
+                <button class="btn ghost sm" data-mi-play="${i}">▶</button>
+                <button class="btn primary sm" data-mi-add="${i}">+ Cache &amp; Timeline</button>
+              </div>
+            </div>`,
+          )
+          .join("")
+      : `<div class="empty-msg">No meme sounds found for "${esc(query)}".</div>`;
+    box.querySelectorAll("[data-mi-play]").forEach((b) =>
+      b.addEventListener("click", () => {
+        const it = items[Number(b.dataset.miPlay)];
+        if (!it) return;
+        try { miPreviewAudio?.pause(); } catch {}
+        miPreviewAudio = new Audio(it.url);
+        void miPreviewAudio.play().catch(() => toast("Could not preview sound.", null, null, 2500));
+      }),
+    );
+    box.querySelectorAll("[data-mi-add]").forEach((b) =>
+      b.addEventListener("click", async () => {
+        const it = items[Number(b.dataset.miAdd)];
+        if (!it) return;
+        b.disabled = true;
+        try {
+          const res2 = await api("/api/audio/import-url", { url: it.url, label: it.title });
+          if (res2.error) return toast(res2.error, null, null, 3500);
+          if (S.source?.type === "file" && res2.saved?.path) {
+            await api("/api/edl/sfx", { video: S.source.path, duration: S.dur, time: S.t, filePath: res2.saved.path, label: it.title });
+            toast(`Cached & placed "${it.title}" at ${fmt(S.t)}`, null, null, 3500);
+          } else {
+            toast(`Cached "${it.title}" in Project Audio Library.`, null, null, 3500);
+          }
+        } finally {
+          b.disabled = false;
+        }
+      }),
+    );
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+$("miSearchBtn")?.addEventListener("click", () => void runMyInstantsSearch());
+$("miSearchInput")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") void runMyInstantsSearch();
+});
+document.querySelectorAll("#audioTabs .scat").forEach((b) =>
+  b.addEventListener("click", () => {
+    const tab = b.dataset.atab;
+    document.querySelectorAll("#audioTabs .scat").forEach((x) => x.classList.toggle("active", x.dataset.atab === tab));
+    document.querySelectorAll(".audio-pane").forEach((p) => { p.hidden = p.dataset.apane !== tab; });
+    if (tab === "meme" && !$("miResults")?.children.length) void runMyInstantsSearch();
+  }),
+);
 function renderAudioLib() {
   const el = $("audioLibList");
+  const cnt = $("projAudioCount");
+  if (cnt) cnt.textContent = (S.audioFiles ?? []).length ? `(${S.audioFiles.length})` : "";
   el.innerHTML = (S.audioFiles ?? []).length
     ? S.audioFiles
         .map(
@@ -2134,6 +2232,170 @@ function renderAudioLib() {
       toast(`Placed ${b.dataset.name} at ${fmt(S.t)}`, null, null, 3000);
     }),
   );
+}
+
+// ---- GIFs & Meme Overlays Studio ----
+if ($("giphyKeyInput")) $("giphyKeyInput").value = localStorage.getItem("fpl_giphy_key") || "";
+$("giphyKeyInput")?.addEventListener("change", (e) => {
+  localStorage.setItem("fpl_giphy_key", (e.target.value || "").trim());
+});
+async function runOverlaySearch() {
+  const btn = $("ovlSearchBtn");
+  const box = $("ovlSearchResults");
+  if (!box) return;
+  const query = ($("ovlSearchInput")?.value || "").trim();
+  const tag = $("ovlTagPick")?.value || "reactions";
+  const giphyKey = ($("giphyKeyInput")?.value || "").trim();
+  if (btn) btn.disabled = true;
+  box.innerHTML = `<div class="empty-msg">Searching memes &amp; GIFs…</div>`;
+  try {
+    const res = await api("/api/overlays/search", { query, tag, giphyKey });
+    if (res.error) {
+      box.innerHTML = `<div class="empty-msg">${esc(res.error)}</div>`;
+      return;
+    }
+    const items = res.items ?? [];
+    box.innerHTML = items.length
+      ? items
+          .map(
+            (it, i) => `<div class="ovl-card">
+              <div class="ovl-thumb"><img src="${esc(it.thumbUrl || it.url)}" loading="lazy" alt="${esc(it.title)}" /></div>
+              <div class="ovl-meta">
+                <span class="meta">${esc(it.source || "MEME")} · ${it.kind === "gif" ? "GIF" : "IMG"}</span>
+                <h4 title="${esc(it.title)}">${esc(it.title)}</h4>
+                <div class="sv-actions">
+                  <button class="btn primary sm" data-ovl-add="${i}">+ Cache &amp; Timeline</button>
+                </div>
+              </div>
+            </div>`,
+          )
+          .join("")
+      : `<div class="empty-msg">No memes/GIFs matched "${esc(query)}". Clear search to shuffle ${esc(tag)}.</div>`;
+    box.querySelectorAll("[data-ovl-add]").forEach((b) =>
+      b.addEventListener("click", async () => {
+        const it = items[Number(b.dataset.ovlAdd)];
+        if (!it) return;
+        b.disabled = true;
+        try {
+          const res2 = await api("/api/overlays/import-url", { url: it.url, label: it.title });
+          if (res2.error) return toast(res2.error, null, null, 3500);
+          if (S.source?.type === "file" && res2.saved?.path) {
+            await api("/api/edl/overlay", { video: S.source.path, duration: S.dur, time: S.t, path: res2.saved.path, label: it.title });
+            toast(`Cached & placed "${it.title}" at ${fmt(S.t)}`, null, null, 3500);
+          } else {
+            toast(`Cached "${it.title}" in Project Overlays.`, null, null, 3500);
+          }
+        } finally {
+          b.disabled = false;
+        }
+      }),
+    );
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+$("ovlSearchBtn")?.addEventListener("click", () => void runOverlaySearch());
+$("ovlSearchInput")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") void runOverlaySearch();
+});
+document.querySelectorAll("#ovlTabs .scat").forEach((b) =>
+  b.addEventListener("click", () => {
+    const tab = b.dataset.otab;
+    document.querySelectorAll("#ovlTabs .scat").forEach((x) => x.classList.toggle("active", x.dataset.otab === tab));
+    document.querySelectorAll(".audio-pane[data-opane]").forEach((p) => { p.hidden = p.dataset.opane !== tab; });
+    if (tab === "search" && !$("ovlSearchResults")?.children.length) void runOverlaySearch();
+  }),
+);
+$("ovlUploadInput")?.addEventListener("change", (e) => {
+  const f = e.target.files?.[0];
+  if (!f) return;
+  const r = new FileReader();
+  r.onload = async () => {
+    const res = await api("/api/overlays/upload", { filename: f.name, dataUrl: r.result });
+    if (res.saved) toast(`Uploaded overlay: ${res.saved.name}`, null, null, 3500);
+  };
+  r.readAsDataURL(f);
+});
+$("ovlUrlBtn")?.addEventListener("click", async () => {
+  const url = ($("ovlUrlInput")?.value || "").trim();
+  if (!url) return toast("Paste a direct GIF or image URL first.", null, null, 2500);
+  $("ovlUrlBtn").disabled = true;
+  try {
+    const res = await api("/api/overlays/import-url", { url });
+    if (res.error) return toast(res.error, null, null, 3500);
+    $("ovlUrlInput").value = "";
+    toast(`Imported overlay: ${res.saved?.name || "overlay"}`, null, null, 3500);
+  } finally {
+    $("ovlUrlBtn").disabled = false;
+  }
+});
+function starterOvlSvg(p) {
+  return `<svg viewBox="0 0 420 120" xmlns="http://www.w3.org/2000/svg"><rect x="8" y="10" width="404" height="100" rx="22" fill="${p.bg}" stroke="${p.stroke}" stroke-width="5"/><text x="210" y="75" text-anchor="middle" font-family="Impact,sans-serif" font-size="44" font-weight="900" fill="${p.fg}">${esc(p.text)}</text></svg>`;
+}
+function renderOverlaysView() {
+  const sEl = $("starterOvlList");
+  const pEl = $("projOvlList");
+  const cnt = $("projOvlCount");
+  const allProj = [...(S.overlayFiles ?? []), ...(S.projectOverlays ?? [])];
+  if (cnt) cnt.textContent = allProj.length ? `(${allProj.length})` : "";
+  if (sEl) {
+    sEl.innerHTML = (S.starterOverlays ?? [])
+      .map(
+        (p) => `<div class="ovl-card">
+          <div class="ovl-thumb">${starterOvlSvg(p)}</div>
+          <div class="ovl-meta">
+            <span class="meta">${esc(p.category)}</span>
+            <h4>${esc(p.title)}</h4>
+            <div class="sv-actions">
+              <button class="btn primary sm" data-add-starter-ovl="${esc(p.id)}">+ Timeline</button>
+            </div>
+          </div>
+        </div>`,
+      )
+      .join("");
+    sEl.querySelectorAll("[data-add-starter-ovl]").forEach((b) =>
+      b.addEventListener("click", async () => {
+        b.disabled = true;
+        try {
+          const res = await api("/api/overlays/starter", { id: b.dataset.addStarterOvl });
+          if (res.error) return toast(res.error, null, null, 3500);
+          if (S.source?.type === "file" && res.saved?.path) {
+            await api("/api/edl/overlay", { video: S.source.path, duration: S.dur, time: S.t, path: res.saved.path, label: res.saved.title || res.saved.name });
+            toast(`Placed ${res.saved.title || res.saved.name} at ${fmt(S.t)}`, null, null, 3000);
+          } else {
+            toast(`Saved ${res.saved?.name} to Project Overlays.`, null, null, 3000);
+          }
+        } finally {
+          b.disabled = false;
+        }
+      }),
+    );
+  }
+  if (pEl) {
+    pEl.innerHTML = allProj.length
+      ? allProj
+          .map(
+            (o) => `<div class="ovl-card">
+              <div class="ovl-thumb"><img src="/p/${encPath(o.path)}" loading="lazy" alt="${esc(o.name || base(o.path))}" /></div>
+              <div class="ovl-meta">
+                <span class="meta">${o.kind === "gif" ? "GIF" : "IMAGE"}</span>
+                <h4>${esc(o.name || base(o.path))}</h4>
+                <div class="sv-actions">
+                  <button class="btn primary sm" data-place-ovl="${esc(o.path)}" data-lbl="${esc(o.name || base(o.path))}">+ Timeline</button>
+                </div>
+              </div>
+            </div>`,
+          )
+          .join("")
+      : `<div class="empty-msg">No GIFs or images yet. Upload one or import from URL above.</div>`;
+    pEl.querySelectorAll("[data-place-ovl]").forEach((b) =>
+      b.addEventListener("click", async () => {
+        if (S.source?.type !== "file") return toast("Open a video in Editor first.", null, null, 3000);
+        await api("/api/edl/overlay", { video: S.source.path, duration: S.dur, time: S.t, path: b.dataset.placeOvl, label: b.dataset.lbl });
+        toast(`Placed ${b.dataset.lbl} on Overlays at ${fmt(S.t)}`, null, null, 3000);
+      }),
+    );
+  }
 }
 
 // ---- Before / After Wipe ----
