@@ -1,124 +1,107 @@
-# Final Phase Lite
+# Final Phase Studio (Lite → Full Upgrade)
 
-A free window for the videos you make with Claude Code or OpenCode.
+A local-first, AI-assisted video editing studio that runs on your machine with **Antigravity (`agy`)**, **Claude Code**, **OpenCode**, or **Ollama** — pairing live HyperFrames composition previews and a non-destructive 5-track video editor with GPU-accelerated FFmpeg rendering.
 
-When an AI edits a video, you usually can't see anything until it renders, you don't know if it's stuck, and fixing
-one small thing means describing it in text and rendering everything again. Final Phase Lite fixes those three things:
+---
 
-1. **See what Claude is doing.** Every step as it happens ("Writing captions.html", "Rendering the final video"), with
-   a clock, Claude's own plan as a checklist, and a warning when nothing has happened for a few minutes, so you know
-   when it's stuck instead of waiting in the dark.
-2. **See the video without rendering.** It plays your HyperFrames video straight from its files. Scrub, step frame by
-   frame, see each scene on the timeline. When Claude saves a change, the preview reloads by itself, on the same
-   moment.
-3. **Circle it and say what to change.** Pause anywhere, draw a circle around the thing on the frame (or just click
-   it), and type "make this bigger" or "add a whoosh here". The AI gets the exact second, a picture of that frame with
-   your circle on it, and which part of the video is inside the circle (the title, the caption…), so it fixes the
-   right thing. Your circle stays on the frame while it works, and you watch the change land in it. You render once,
-   at the end.
+## Studio UI Overview
 
-And it shows **what it costs**: the tokens and dollars of each chat and each note, and how much of your Claude plan's
-limit you've used, so you see your credits going before they run out.
+```text
++---------------------------------------------------------------------------------------------------+
+|  Final Phase  [Project / Session]   (Editor | Styles)   [Undo] [Redo] [History] [Thumbs] [Export] |
++----+------------------+----------------------------------------------------+----------------------+
+|    |                  |  [Live preview] [Video v]       [Wipe] [Cap] [FS]  |  Your AI   Checks    |
+| Ed |  Assets          |  +---+------------------------------------------+  |  AI: Agy | Claude    |
+| Th |  - HTML Live     |  | V |                                          |  |  Model: ...          |
+| Sc |  - Videos (+PiP) |  | O |         Stage / Video Player             |  |  [Before/After Wipe] |
+| Re |  - GIFs (+Ovl)   |  | / |      (Circle / Arrow / Hand-Edit)        |  |                      |
+| Vo |  - Audio (+Aud)  |  | X |                                          |  |  Live AI Steps,      |
+| Au |                  |  +---+------------------------------------------+  |  Checklist & Cost    |
+| St |  Versions (V+)   |  0:31.4 / 16:47.8  <  (>)  >  [Loop][1x][Auto-Edit]|                      |
+|    |  - Diff & Revert |  [Snap][In][Out] [Cut][4x][2x][1x] [SFX v][+SFX]   |  Quick Chips:        |
+|    |                  +----------------------------------------------------+  [Cut dead air] ...   |
+|    |                  | Time   | 0:00    2:00    4:00    ...       16:00 |  [Ask or circle...]  |
+|    |                  | Video  | [CUT][  Keep  ][ 4x ][CUT][   Keep    ] |                      |
+|    |                  | Audio  | ||| |||| ||| [♪ whoosh] |||| ||||| |||| |                      |
+|    |                  | Overlays| [GIF meme.gif]   (o)       [IMG pop]   |                      |
+|    |                  | Effects| [⚡ 4x]   |      [⚡ 4x]     • (SFX)    |                      |
+|    |                  | Notes  |   (•)                    (•)            |                      |
++----+------------------+----------------------------------------------------+----------------------+
+```
 
-It runs on your computer, with your own Claude Code subscription, or with **OpenCode and its free models: no account,
-no API key, $0**.
+---
 
-## Edit for free with OpenCode
+## Key Capabilities
 
-[OpenCode](https://opencode.ai) is an open-source coding agent like Claude Code. It comes with free models that need
-no account. In the window's chat, pick **AI: OpenCode** and a model marked **FREE**: every note then costs $0, and the
-cost box shows it. Models marked "sees pictures" also look at the frame you paused on; the others get the exact second.
-Any paid model you've connected to OpenCode shows its price next to its name.
+### 1. Multi-Provider AI Editing (`Antigravity`, `Claude Code`, `OpenCode`, `Ollama`)
+- **Antigravity (`agy`)**: Discovers models via `agy models`, streams `--output-format stream-json --dangerously-skip-permissions`, tracks sessions in `.final-phase-lite/agy-sessions.json`, and mirrors live tool steps.
+- **Claude Code & OpenCode**: Live step streaming, Todo/plan checklists, token/cost tracking, and zero-cost local editing with **Ollama** (`32k+` context recommended).
+- **Circle, Arrow & Hand-Edit**: Pause on any frame, circle (`C`) or point an arrow (`A`) at an element, clear annotations (`×`), or switch to Pointer (`V`) to hand-edit live HyperFrames DOM elements.
 
-## Edit with a model on your own computer (Ollama)
+### 2. Non-Destructive 5-Track Timeline (`Video · Audio · Overlays · Effects · Notes`)
+- **Video**: Visualizes `keep`, `cut`, and `2×`/`4×` speed segments (`edl.json`) with click-to-select, range `In`/`Out` marking, and live EDL playback preview.
+- **Audio**: Displays the per-second audio energy heatmap alongside draggable audio/music/SFX clips (`♪`).
+- **Overlays**: Automatically scans project `.gif`, `.png`, `.jpg`, `.webp`, `.svg`, and secondary videos (`+ Overlay` / `+ PiP`), placing draggable clips on the timeline with live stage preview (`#ovlPreview`), plus clickable frame-mark indicators (`⭕` / `↗`).
+- **Effects**: Renders speed-ramps (`⚡ 4×`), cut markers, and draggable SFX triggers (`moveId` / click-to-remove).
+- **Notes**: Displays timestamped AI note pins aligned to the exact video second.
+- **Snapshots & Undo/Redo**: Save version snapshots (`V+`), inspect EDL diffs (cuts, speedups, effective duration), and revert or undo/redo anytime.
 
-[Ollama](https://ollama.com) runs open models on your own computer: free, private, no internet needed. Small models
-(a 9B like `qwen3.5:9b`) aren't great at finding things in a video project on their own, and that's exactly what
-Final Phase Lite does for them: when you circle something, the note tells the model which element it is and the exact
-lines in the code that make it, style it and animate it. The model only has to change those lines.
+### 3. Auto-Edit, Analysis & GPU-Accelerated Export
+- **Analyze & Auto-Edit**: Probes video with `ffprobe`, detects hardware encoders (`h264_nvenc`, `h264_qsv`, `h264_amf`, or `libx264` fallback), scans audio RMS + keyframe visual motion, builds a 120-bin heatmap, and generates a tight rough cut (`autoGenerateEdl`).
+- **FFmpeg Render Pipeline**: Renders exact `-ss <start> -t <duration>` segments, chains `atempo` filters for arbitrary speeds, mixes procedural & external/CC0 SFX, normalizes to `-14 LUFS` (`loudnorm`), and writes `+faststart` MP4s.
+- **Before / After Wipe & Checks**: Automatically extracts high-action frames for `#inlineWipe` / full-screen split comparison and flags dead intros, pacing issues, or unedited timelines with one-click fixes.
 
-1. Install [OpenCode](https://opencode.ai) and [Ollama](https://ollama.com), and pull a model that can use tools:
-   `ollama pull qwen3.5:9b` (or a bigger one if your computer has the memory).
-2. **In Ollama's settings, set Context length to 32k or more.** Ollama starts at 4k on most laptops, and OpenCode's
-   instructions alone are about 11k, so with 4k the model never sees what it's supposed to do. The window warns you if
-   it's still too small.
-3. In the window, pick **AI: OpenCode** and your Ollama model (marked **LOCAL · FREE**). The window connects OpenCode
-   to Ollama by itself; nothing in your settings is changed.
+### 4. Built-In Studio Views
+- **Editor**: Main stage, 5-track timeline, Assets/Versions sidebar, and AI chat/checks.
+- **Thumbnails**: Extracts top high-action candidate frames, renders text/badge overlays on HTML5 `<canvas>`, and saves `1280×720` PNGs.
+- **Scripts & Research**: Persistent Markdown document workspace (`.final-phase-lite/scripts/`, `.final-phase-lite/research/`) with AI-ready prompt builders.
+- **Voice & Sound Library**: Upload `.mp3`/`.wav`/`.ogg`, generate offline Windows `System.Speech` TTS, and search/audition 18 bundled synthesized SFX/music loops plus external CC0 sound packs (`248+` sounds).
+- **Autopilot**: Scan folders and run sequential batch auto-edits/renders with live progress and stop controls.
+- **Styles, Kits & Living Looks**: Browse starter HyperFrames kits, import/export `.json` kits, filter by category (`Faceless`, `Kits`, `Living Looks`, `Pacing Presets`), hover to play loop previews, watch full samples with audio, and apply directly with AI.
 
-For local models the window leaves the list of every installed skill out of OpenCode's instructions (that list can be
-20,000 tokens), so each answer starts much faster.
+---
 
-Tested on an Apple M5 MacBook with 16 GB of memory: circling "Episode 1" and typing "make this red", Qwen 3.5 9B made
-the change in about 20 seconds, at $0. Expect small models to be good at precise changes you point at, and much less
-good at big ones ("add a new scene"). For those, use Claude Code or a bigger model.
+## Install & Run
 
-## Install
+### Prerequisites
+- **Node.js 20+** (22.5+ recommended for live OpenCode streaming)
+- **FFmpeg / FFprobe** on `PATH` (for video analysis, thumbnail extraction, and MP4 export)
+- At least one AI CLI: **Antigravity (`agy`)**, **Claude Code (`claude`)**, or **OpenCode (`opencode`)**
 
-1. Download it: on this page, **Code → Download ZIP**, then unzip it. Or in a terminal:
-   `git clone https://github.com/Jadouminou/final-phase-lite.git`
-2. Open the folder in Claude Code.
-3. Say: **install this for me**
+### Quick Start
+```bash
+git clone https://github.com/thisisdarkstar/final-phase.git
+cd final-phase
+node server.mjs "<path-to-your-video-folder>"
+```
 
-Claude checks your computer (Node 20+, Claude Code or OpenCode, FFmpeg) and adds the `final-phase-lite` skill. You never type a
-command. To take it out again: "remove Final Phase Lite" (it runs `node install.mjs --remove`).
+Options:
+- `--port 5000` — run on a custom port (default: `4848`, with companion live preview on `port + 1`)
+- `--no-open` — start the server without automatically opening a browser tab
 
-## Use it
+### Keyboard Shortcuts
+- `Space` — Play / Pause
+- `←` / `→` — Step 1 frame (`Shift + ←` / `→` jumps 1 second)
+- `C` / `A` / `V` — Circle, Arrow, or Pointer (Hand-Edit) tool
 
-Open Claude Code in the folder where you make a video and say **open Final Phase Lite**. It opens in your browser.
+---
 
-- Start an edit in the terminal like you always do, in Claude Code or OpenCode: the window follows that session by
-  itself.
-- Or type straight into the window's chat: it starts a session in that folder with the AI and model picked above the
-  chat.
-- While Claude works, you can keep adding notes: they go in as soon as it's done.
-- **Render** asks Claude to render the final video. New renders appear in the window by themselves.
+## Architecture & Tests
 
-Keys: Space plays or pauses, ← and → step one frame, Shift + ← / → jumps a second. Click the video to pause it;
-once paused, drag on it to circle something. Clicking a note in the chat brings back its moment and its circle.
+- `server.mjs` — HTTP + SSE server, project watcher, hot UI reload (`ui-reload`), and `/api/*` endpoints (`/api/edl/*`, `/api/analyze`, `/api/render`, `/api/checks`, `/api/thumbs/*`, `/api/studio/*`, `/api/audio/*`, `/api/autopilot/*`, `/api/kits/*`)
+- `lib/agents/` — Adapters for `antigravity.mjs`, `claude.mjs`, `opencode.mjs`, and cross-platform binary discovery (`bin.mjs`)
+- `lib/edl.mjs`, `lib/analyze.mjs`, `lib/render.mjs`, `lib/checks.mjs` — Non-destructive EDL, audio/motion analysis, FFmpeg segment & SFX rendering, and automated quality checks
+- `lib/project.mjs`, `lib/thumbs.mjs`, `lib/studio.mjs`, `lib/audio.mjs`, `lib/autopilot.mjs`, `lib/kits.mjs`, `lib/sounds.mjs` — Media scanning, thumbnail extraction, docs, TTS/audio, batch autopilot, kits/styles catalog, and sound library
+- `public/` — Studio UI (`index.html`, `style.css`, `app.js`, `bridge.js`) and bundled OFL fonts & synthesized SFX/music (`public/assets/`)
 
-Without the skill: `node server.mjs "<your video folder>"` (add `--port 5000` to change the port, `--no-open` to not
-open the browser).
+Run the test suite:
+```bash
+npm test
+```
 
-## Good to know
+---
 
-- **What plays live:** HyperFrames videos (an `index.html` with `data-composition-id`), which is what most Claude Code
-  video skills make. Anything else shows its latest render (`.mp4`, `.mov`, `.webm`) instead.
-- **Your notes** are kept in `.final-phase-lite/` inside your video folder (with their pictures). That folder keeps
-  itself out of git.
-- **Sessions from the terminal:** a note sent from the window continues that conversation as a copy, so your terminal
-  session is left as it was.
-- **What it costs:** OpenCode reports the price of every step, so its dollars are exact. Claude Code on a plan shows
-  tokens and your limit (the share used and when it resets, updated each time you send a note); the dollar figure on
-  each note is what it would cost at API prices, but it's included in your plan.
-- **Permissions:** notes from the window run `claude -p` (or `opencode run`) in your video folder. Nobody is there to
-  answer a permission question, so Claude may read, write and edit files and run commands, and anything else is
-  refused; OpenCode runs with `--auto`, which approves its questions except anything you've denied. Your own rules
-  still apply.
-- **Privacy:** it only listens on your own computer (127.0.0.1), only serves files from your video folder (never hidden
-  files like `.git` or your notes), and never touches your logins. The live preview runs on a separate loopback port so
-  composition scripts can't reach the window or its API. It reads Claude Code's session logs in `~/.claude/projects`
-  and OpenCode's sessions in `~/.local/share/opencode` (read-only) to show the steps.
-- **OpenCode's steps live** need Node 22.5 or newer. On older Node they appear once each answer is done.
-- **Ollama:** the window looks for it at `http://127.0.0.1:11434` (or `OLLAMA_HOST`). If you've already set Ollama up
-  in OpenCode yourself, your own setup is used as it is.
-- Tested on a Mac with Claude Code 2.1 and OpenCode 1.19. It's written to work on Windows and Linux too, but that
-  hasn't been tried yet.
+## License & Credits
 
-## What Final Phase adds
-
-This is the free version. [Final Phase](https://finalphase.tech) is the full app: it installs on your Mac, has 20
-editing styles you pick with a click, faceless videos, script writing, a time estimate before every edit, and editing
-by hand (click anything in the video to move it or change its colour).
-
-## Why it's free
-
-To give something back.
-
-## License
-
-MIT, see [LICENSE](LICENSE). Free to use, change and share.
-
-## Credits
-
-The live preview uses the HyperFrames runtime (Apache-2.0, HeyGen and the HyperFrames contributors), see
-`vendor/hyperframes/NOTICE.md` and its licence in `vendor/hyperframes/LICENSE`.
+- **License:** MIT — see [LICENSE](LICENSE).
+- **Live Preview Runtime:** Uses the HyperFrames runtime (Apache-2.0, HeyGen and the HyperFrames contributors); see `vendor/hyperframes/NOTICE.md` and `vendor/hyperframes/LICENSE`.
