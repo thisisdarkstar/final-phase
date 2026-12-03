@@ -94,9 +94,10 @@ open the browser).
   answer a permission question, so Claude may read, write and edit files and run commands, and anything else is
   refused; OpenCode runs with `--auto`, which approves its questions except anything you've denied. Your own rules
   still apply.
-- **Privacy:** it only listens on your own computer (127.0.0.1), only serves files from your video folder, and never
-  touches your logins. It reads Claude Code's session logs in `~/.claude/projects` and OpenCode's sessions in
-  `~/.local/share/opencode` (read-only) to show the steps.
+- **Privacy:** it only listens on your own computer (127.0.0.1), only serves files from your video folder (never hidden
+  files like `.git` or your notes), and never touches your logins. The live preview runs on a separate loopback port so
+  composition scripts can't reach the window or its API. It reads Claude Code's session logs in `~/.claude/projects`
+  and OpenCode's sessions in `~/.local/share/opencode` (read-only) to show the steps.
 - **OpenCode's steps live** need Node 22.5 or newer. On older Node they appear once each answer is done.
 - **Ollama:** the window looks for it at `http://127.0.0.1:11434` (or `OLLAMA_HOST`). If you've already set Ollama up
   in OpenCode yourself, your own setup is used as it is.

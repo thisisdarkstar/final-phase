@@ -14,33 +14,41 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { summarize } from "./lib/transcript.mjs";
 import {
-  scanProject, compositionInfo, pinnedHyperframes, safeJoin, HIDDEN_WORK, VIDEO_EXT,
+  scanProject, compositionInfo, pinnedHyperframes, safeJoin, isServable, HIDDEN_WORK, VIDEO_EXT,
 } from "./lib/project.mjs";
 import * as claude from "./lib/agents/claude.mjs";
 import * as oc from "./lib/agents/opencode.mjs";
 import * as ollama from "./lib/agents/ollama.mjs";
+import * as agy from "./lib/agents/antigravity.mjs";
 import { buildMessage, loadNotes, saveNotes, savePicture, snapshotFrame, NOTES_DIR } from "./lib/notes.mjs";
 import { locate } from "./lib/locate.mjs";
+import { parseArgs } from "./lib/args.mjs";
+import { loadEdl, saveEdl, initEdl, applyRangeAction, autoGenerateEdl, loadEdlVersions, saveEdlVersion, edlDiff } from "./lib/edl.mjs";
+import { loadAnalysis, analyzeVideo } from "./lib/analyze.mjs";
+import { startRender, SFX_PRESETS } from "./lib/render.mjs";
+import { runChecks } from "./lib/checks.mjs";
+import { extractCandidateFrames, listThumbs, saveThumb } from "./lib/thumbs.mjs";
+import { listDocs, saveDoc, deleteDoc } from "./lib/studio.mjs";
+import { listAudio, saveAudioFile, generateLocalTts } from "./lib/audio.mjs";
+import { createAutopilot, scanWatchFolder } from "./lib/autopilot.mjs";
+import { listKits, saveCustomKit, applyKitToProject, loadExternalCatalog, EXT_PREVIEWS_DIR } from "./lib/kits.mjs";
+import { loadSoundLibrary, resolveSoundFile, findPackRoot } from "./lib/sounds.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const NAME = "Final Phase Lite";
 const VERSION = "0.1.0";
 
 // ---- arguments ----
-const argv = process.argv.slice(2);
-const optIndex = argv.indexOf("--port");
-const positional = argv.filter((a, i) => !a.startsWith("--") && i !== optIndex + 1);
+const { folder, port: START_PORT, open: OPEN_BROWSER } = parseArgs(process.argv.slice(2));
 // The folder's real path (no symlinks), as Claude Code and OpenCode record it.
 const ROOT = (() => {
-  const p = path.resolve(positional[0] ?? process.cwd());
+  const p = path.resolve(folder ?? process.cwd());
   try {
     return realpathSync(p);
   } catch {
     return p;
   }
 })();
-const START_PORT = Number(optIndex >= 0 ? argv[optIndex + 1] : process.env.LITE_PORT ?? 4848) || 4848;
-const OPEN_BROWSER = !argv.includes("--no-open");
 const TOKEN = randomBytes(18).toString("hex");
 
 try {
@@ -61,10 +69,10 @@ setInterval(() => {
 }, 20000).unref();
 
 // ---- the project: compositions and videos ----
-let project = { entries: [], entryInfo: {}, videos: [], hfVersion: null };
+let project = { entries: [], entryInfo: {}, videos: [], overlays: [], audio: [], hfVersion: null };
 let scanTimer = null;
 async function rescan() {
-  const { entries, videos } = await scanProject(ROOT);
+  const { entries, videos, overlays, audio } = await scanProject(ROOT);
   const entryInfo = {};
   for (const e of entries) entryInfo[e] = await compositionInfo(path.join(ROOT, ...e.split("/")));
   // A video still being written (a render in progress) shows up once it has stopped growing.
@@ -75,10 +83,10 @@ async function rescan() {
     scanTimer = setTimeout(() => void rescan().then(() => broadcast("project", projectPayload())), 3000);
   }
   const hfVersion = entries[0] ? await pinnedHyperframes(path.join(ROOT, ...path.dirname(entries[0]).split("/").filter((s) => s !== "."))) : null;
-  project = { entries, entryInfo, videos: settled, hfVersion };
+  project = { entries, entryInfo, videos: settled, overlays: overlays ?? [], audio: audio ?? [], hfVersion };
   return project;
 }
-const projectPayload = () => ({ entries: project.entries, entryInfo: project.entryInfo, videos: project.videos });
+const projectPayload = () => ({ entries: project.entries, entryInfo: project.entryInfo, videos: project.videos, overlays: project.overlays, audio: project.audio });
 
 // Whatever Claude saves shows up at once: the window reloads the live preview, and new renders appear.
 let changed = new Set();
@@ -95,6 +103,15 @@ try {
 } catch (e) {
   console.warn(`Couldn't watch the folder for changes (${e.message}). Use the reload button in the window.`);
 }
+// Hot-reload browser tabs automatically whenever Studio UI files in public/ change.
+let uiTimer = null;
+try {
+  watch(path.join(HERE, "public"), (_ev, file) => {
+    if (!file) return;
+    clearTimeout(uiTimer);
+    uiTimer = setTimeout(() => broadcast("ui-reload", { file: String(file), at: Date.now() }), 250);
+  });
+} catch {}
 async function flushChanges() {
   const files = [...changed];
   changed = new Set();
@@ -106,9 +123,9 @@ async function flushChanges() {
   if (code.length) broadcast("files", { changed: code.slice(0, 40), at: Date.now() });
 }
 
-// ---- the AI session being watched: Claude Code or OpenCode ----
-const AGENTS = { claude, opencode: oc };
-const BIN = { claude: claude.findClaude(), opencode: oc.findOpenCode() };
+// ---- the AI session being watched: Antigravity, Claude Code or OpenCode ----
+const AGENTS = { claude, opencode: oc, antigravity: agy };
+const BIN = { claude: claude.findClaude(), opencode: oc.findOpenCode(), antigravity: agy.findAntigravity() };
 const MAX_EVENTS = 1500;
 const follow = { agent: null, id: null, follower: null, events: [], lastTs: null, title: "", model: null, pinned: false };
 
@@ -130,8 +147,14 @@ async function followSession(s, pinned = false) {
   Object.assign(follow, { agent: s?.agent ?? null, id: s?.id ?? null, follower: null, events: [], lastTs: null, title: s?.title ?? "", model: s?.model ?? null, pinned });
   if (s?.id) {
     const id = s.id;
-    follow.follower = s.agent === "opencode" ? new oc.Follower(id) : new claude.Follower(ROOT, id);
+    follow.follower =
+      s.agent === "opencode"
+        ? new oc.Follower(id)
+        : s.agent === "antigravity"
+        ? new agy.Follower(id)
+        : new claude.Follower(ROOT, id);
     if (s.agent === "opencode" && !follow.model) follow.model = oc.sessionModel(id);
+    if (s.agent === "antigravity" && !follow.model) follow.model = agy.sessionModel(id);
     const evs = await follow.follower.poll();
     if (follow.id === id) takeEvents(evs);
   }
@@ -154,31 +177,39 @@ async function tick() {
 
 /** Both AIs' sessions in this folder, newest first. */
 async function listAllSessions(limit = 12) {
-  const all = [...(await claude.listSessions(ROOT, limit)), ...oc.listSessions(ROOT, limit)];
+  const all = [...(await claude.listSessions(ROOT, limit)), ...oc.listSessions(ROOT, limit), ...agy.listSessions(ROOT, limit)];
   return all.sort((a, b) => b.mtime - a.mtime).slice(0, limit);
 }
 const keyOf = (s) => (s ? `${s.agent}:${s.id}` : null);
 let lastNewest = null;
+let lastSessionsSig = "";
 async function watchSessions() {
+  const all = await listAllSessions();
   // A new session in this folder (you started one in the terminal): watch it, unless you picked one yourself.
-  const [newest] = await listAllSessions(1);
+  const [newest] = all;
   if (newest && keyOf(newest) !== lastNewest) {
     const first = lastNewest === null;
     lastNewest = keyOf(newest);
     if (!follow.pinned && newest.id !== follow.id && (first || !run.active)) await followSession(newest);
-    broadcast("sessions", await listAllSessions());
+  }
+  // Titles and older sessions change too; refresh the picker whenever its contents actually differ.
+  const sig = all.map((s) => `${s.agent}:${s.id}:${s.title}:${s.mtime}`).join("|");
+  if (sig !== lastSessionsSig) {
+    lastSessionsSig = sig;
+    broadcast("sessions", all);
   }
 }
 
 // ---- which AI and model new messages use ----
 const SETTINGS_FILE = path.join(ROOT, NOTES_DIR, "settings.json");
-const settings = { agent: BIN.claude ? "claude" : BIN.opencode ? "opencode" : "claude", model: null };
+const settings = { agent: BIN.antigravity ? "antigravity" : BIN.claude ? "claude" : BIN.opencode ? "opencode" : "claude", model: null };
 try {
   const saved = JSON.parse(await readFile(SETTINGS_FILE, "utf8"));
   if (BIN[saved.agent]) settings.agent = saved.agent;
   if (typeof saved.model === "string") settings.model = saved.model;
 } catch {}
-let models = [];
+const modelsByAgent = { opencode: [], antigravity: [] };
+const modelsFor = (agent) => modelsByAgent[agent] ?? [];
 // Ollama's models, handed to OpenCode for each run when OpenCode isn't set up for Ollama itself.
 let ocEnv = {};
 let localWarning = null;
@@ -194,15 +225,30 @@ if (BIN.opencode) {
     }
     return list;
   })().then((list) => {
-    models = list;
-    if (!settings.model || !list.some((m) => m.id === settings.model)) {
+    modelsByAgent.opencode = list;
+    if (settings.agent === "opencode" && (!settings.model || !list.some((m) => m.id === settings.model))) {
       const last = oc.lastUsedModel();
       settings.model = (list.find((m) => m.id === last) ?? list.find((m) => m.free) ?? list[0])?.id ?? null;
     }
     broadcast("settings", settingsPayload());
   });
 }
-const settingsPayload = () => ({ ...settings, models, localWarning, agents: { claude: !!BIN.claude, opencode: !!BIN.opencode } });
+if (BIN.antigravity) {
+  void agy.listModels(BIN.antigravity, ROOT).then((list) => {
+    modelsByAgent.antigravity = list;
+    if (settings.agent === "antigravity" && (!settings.model || !list.some((m) => m.id === settings.model))) {
+      settings.model = (list.find((m) => /medium/i.test(m.id)) ?? list[0])?.id ?? null;
+    }
+    broadcast("settings", settingsPayload());
+  });
+}
+const settingsPayload = () => ({
+  ...settings,
+  models: modelsFor(settings.agent),
+  modelsByAgent,
+  localWarning,
+  agents: { claude: !!BIN.claude, opencode: !!BIN.opencode, antigravity: !!BIN.antigravity },
+});
 
 /** After a local model has run: is Ollama giving it enough memory for OpenCode's instructions? */
 async function checkLocalContext(model) {
@@ -216,6 +262,32 @@ async function checkLocalContext(model) {
 }
 const saveSettings = () => mkdir(path.dirname(SETTINGS_FILE), { recursive: true }).then(() => writeFile(SETTINGS_FILE, JSON.stringify({ agent: settings.agent, model: settings.model }))).catch(() => {});
 
+// ---- EDL timeline, analysis & native render ----
+let edl = await loadEdl(ROOT);
+let edlVersions = await loadEdlVersions(ROOT);
+const undoStack = [];
+const redoStack = [];
+function pushUndo(prev) {
+  if (!prev) return;
+  undoStack.push(JSON.parse(JSON.stringify(prev)));
+  if (undoStack.length > 40) undoStack.shift();
+  redoStack.length = 0;
+}
+const historyPayload = () => ({ canUndo: undoStack.length > 0, canRedo: redoStack.length > 0 });
+let analysis = await loadAnalysis(ROOT);
+let analyzing = false;
+let activeRender = null;
+let renderInfo = { active: false, stage: "", pct: 0, error: null, lastFile: null };
+const renderStatus = () => ({ ...renderInfo });
+const autopilot = createAutopilot({
+  root: ROOT,
+  onState: (st) => broadcast("autopilot", st),
+  onFinishedOne: async () => {
+    await rescan();
+    broadcast("project", projectPayload());
+  },
+});
+
 // ---- sending notes ----
 let notes = await loadNotes(ROOT);
 for (const n of notes) if (n.status === "preparing" || n.status === "queued" || n.status === "sent") n.status = n.status === "sent" ? "unknown" : "queued";
@@ -224,7 +296,7 @@ const runPayload = () => ({
   active: run.active ? { agent: run.active.agent, sessionId: run.active.sessionId, startedAt: run.active.startedAt, noteIds: run.active.noteIds } : null,
   last: run.last,
   limit: run.limit,
-  claude: !!BIN.claude || !!BIN.opencode,
+  claude: !!BIN.claude || !!BIN.opencode || !!BIN.antigravity,
 });
 const notesChanged = () => {
   void saveNotes(ROOT, notes).catch(() => {});
@@ -242,7 +314,10 @@ let forceNext = false;
 async function maybeSend() {
   if (run.active) return;
   const ready = notes.filter((n) => n.status === "queued");
-  if (!ready.length) return;
+  if (!ready.length) {
+    forceNext = false; // "Send now" with an empty queue must not skip the wait for the next note.
+    return;
+  }
   // A session goes on with the AI it started with; a new chat uses the one picked in the window.
   const agent = follow.id ? follow.agent : settings.agent;
   const bin = BIN[agent];
@@ -259,7 +334,7 @@ async function maybeSend() {
   // Sessions this window started are continued as they are; one from the terminal is continued as a copy.
   const own = new Set(notes.map((n) => n.sessionId).filter(Boolean));
   const fork = !!resumeId && !own.has(resumeId);
-  const model = agent === "opencode" ? settings.model || follow.model : null;
+  const model = agent === "opencode" || agent === "antigravity" ? settings.model || follow.model : null;
   const prompt = buildMessage(ready);
   for (const n of ready) Object.assign(n, { status: "sent", sentAt: Date.now(), error: undefined, agent, model: model ?? undefined });
   const opts = {
@@ -280,8 +355,14 @@ async function maybeSend() {
       broadcast("run", runPayload());
     },
   };
-  const lean = agent === "opencode" && !!models.find((m) => m.id === model)?.local;
-  const r = agent === "opencode" ? oc.run({ ...opts, model, lean, extraEnv: ocEnv, title: ready[0].text.replace(/\s+/g, " ").slice(0, 60) }) : claude.run(opts);
+  const lean = agent === "opencode" && !!modelsFor("opencode").find((m) => m.id === model)?.local;
+  const noteTitle = ready[0].text.replace(/\s+/g, " ").slice(0, 60);
+  const r =
+    agent === "opencode"
+      ? oc.run({ ...opts, model, lean, extraEnv: ocEnv, title: noteTitle })
+      : agent === "antigravity"
+      ? agy.run({ ...opts, model, title: noteTitle })
+      : claude.run(opts);
   run.active = { agent, stop: r.stop, sessionId: resumeId, startedAt: Date.now(), noteIds: ready.map((n) => n.id) };
   run.last = null;
   broadcast("run", runPayload());
@@ -333,6 +414,7 @@ async function addNote(body) {
   // a circle drawn on it (or for a video file); otherwise HyperFrames takes it here.
   if (time != null && body.picture) note.picture = await savePicture(ROOT, id, body.picture);
   if (time != null && !note.picture && source === "live" && entry) note.picture = await snapshotFrame(ROOT, entry, time, id, project.hfVersion);
+  if (!notes.includes(note)) return { cancelled: true }; // removed while the picture was being taken
   note.status = "queued";
   notesChanged();
   void maybeSend();
@@ -351,6 +433,9 @@ const TYPES = {
 const typeOf = (f) => TYPES[path.extname(f).toLowerCase()] ?? "application/octet-stream";
 
 let PORT = START_PORT;
+// The live preview runs on its own loopback port so composition scripts are a different origin from the window: they
+// can't reach the token, the API, or the parent document, but they can still load their own assets normally.
+let PREVIEW_PORT = 0;
 const ORIGINS = () => [`http://127.0.0.1:${PORT}`, `http://localhost:${PORT}`];
 
 function send(res, status, body, type = "application/json; charset=utf-8") {
@@ -376,7 +461,7 @@ async function serveFile(req, res, file, { live = false } = {}) {
   if (live && type.startsWith("text/html")) {
     // As HyperFrames does: its runtime first, before the composition's own scripts register their timelines.
     const html = await readFile(file, "utf8");
-    const tag = `<script src="/_lite/runtime.js"></script>`;
+    const tag = `<script src="/_lite/runtime.js"></script><script src="/_lite/bridge.js"></script>`;
     const body = /<head[^>]*>/i.test(html) ? html.replace(/<head[^>]*>/i, (h) => h + tag) : tag + html;
     return send(res, 200, body, type);
   }
@@ -399,6 +484,23 @@ async function serveFile(req, res, file, { live = false } = {}) {
   createReadStream(file).pipe(res);
 }
 
+/** Serves the assets a composition needs, on either the window's server or the isolated preview server. */
+async function serveProject(req, res, url) {
+  const p = url.pathname;
+  if (p === "/_lite/runtime.js") return serveFile(req, res, path.join(HERE, "vendor", "hyperframes", "hyperframe.runtime.iife.js"));
+  if (p === "/_lite/bridge.js") return serveFile(req, res, path.join(HERE, "public", "bridge.js"));
+  if (!p.startsWith("/p/")) return send(res, 404, "Not found", "text/plain");
+  let rel;
+  try {
+    rel = decodeURIComponent(p.slice(3));
+  } catch {
+    return send(res, 400, "Bad path", "text/plain");
+  }
+  const file = safeJoin(ROOT, rel);
+  if (!file || !isServable(rel)) return send(res, 403, "Forbidden", "text/plain");
+  return serveFile(req, res, file, { live: url.searchParams.get("live") === "1" });
+}
+
 async function handle(req, res) {
   const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
   // Only this computer's own address: stops other web pages from reaching it through a look-alike domain.
@@ -408,24 +510,29 @@ async function handle(req, res) {
 
   if (p === "/ping") return send(res, 200, { name: NAME, root: ROOT });
   if (p === "/" || p === "/index.html") {
-    const html = (await readFile(path.join(HERE, "public", "index.html"), "utf8")).replaceAll("%%TOKEN%%", TOKEN).replaceAll("%%NAME%%", NAME);
+    const html = (await readFile(path.join(HERE, "public", "index.html"), "utf8"))
+      .replaceAll("%%TOKEN%%", TOKEN)
+      .replaceAll("%%NAME%%", NAME)
+      .replaceAll("%%PREVIEW_BASE%%", `http://127.0.0.1:${PREVIEW_PORT}`);
     return send(res, 200, html, "text/html; charset=utf-8");
   }
   if (["/app.js", "/style.css", "/moon.svg"].includes(p)) return serveFile(req, res, path.join(HERE, "public", p.slice(1)));
+  if (p.startsWith("/assets/")) {
+    const f = safeJoin(path.join(HERE, "public", "assets"), decodeURIComponent(p.slice(8)));
+    return f ? serveFile(req, res, f) : send(res, 403, "Forbidden", "text/plain");
+  }
+  if (p.startsWith("/ext-preview/")) {
+    const f = safeJoin(EXT_PREVIEWS_DIR, decodeURIComponent(p.slice(13)));
+    return f ? serveFile(req, res, f) : send(res, 403, "Forbidden", "text/plain");
+  }
+  if (p.startsWith("/ext-sound/")) {
+    const packDir = findPackRoot();
+    const f = packDir ? safeJoin(packDir, decodeURIComponent(p.slice(11))) : null;
+    return f ? serveFile(req, res, f) : send(res, 403, "Forbidden", "text/plain");
+  }
   // The window reads Claude's status with the same code the server uses.
   if (p === "/lib/transcript.mjs") return serveFile(req, res, path.join(HERE, "lib", "transcript.mjs"));
-  if (p === "/_lite/runtime.js") return serveFile(req, res, path.join(HERE, "vendor", "hyperframes", "hyperframe.runtime.iife.js"));
-  if (p.startsWith("/p/")) {
-    let rel;
-    try {
-      rel = decodeURIComponent(p.slice(3));
-    } catch {
-      return send(res, 400, "Bad path", "text/plain");
-    }
-    const file = safeJoin(ROOT, rel);
-    if (!file) return send(res, 403, "Forbidden", "text/plain");
-    return serveFile(req, res, file, { live: url.searchParams.get("live") === "1" });
-  }
+  if (p === "/_lite/runtime.js" || p === "/_lite/bridge.js" || p.startsWith("/p/")) return serveProject(req, res, url);
 
   if (!p.startsWith("/api/")) return send(res, 404, "Not found", "text/plain");
   // Everything below needs the key this window was given, so no other web page can send Claude anything.
@@ -443,6 +550,18 @@ async function handle(req, res) {
     return send(res, 200, {
       name: NAME, version: VERSION, root: ROOT, folder: path.basename(ROOT), ...projectPayload(), sessions: await listAllSessions(),
       session: sessionPayload(), run: runPayload(), notes, settings: settingsPayload(),
+      edl, edlVersions: edlVersions.map(({ id, name, label, createdAt, diff }) => ({ id, name, label, createdAt, diff })),
+      history: historyPayload(),
+      analysis: analysis ? { video: analysis.video, duration: analysis.duration, heatmap: analysis.heatmap } : null,
+      sfxPresets: loadSoundLibrary(),
+      render: renderStatus(),
+      thumbs: await listThumbs(ROOT),
+      scripts: await listDocs(ROOT, "scripts"),
+      research: await listDocs(ROOT, "research"),
+      audioFiles: await listAudio(ROOT),
+      autopilot: autopilot.state(),
+      kits: await listKits(ROOT),
+      externalStyles: loadExternalCatalog(),
     });
   }
   if (req.method !== "POST") return send(res, 405, { error: "Use POST." });
@@ -462,12 +581,14 @@ async function handle(req, res) {
     return send(res, 200, { ok: true });
   }
   if (p === "/api/send-now") {
-    forceNext = true;
-    void maybeSend();
+    if (notes.some((n) => n.status === "queued")) {
+      forceNext = true;
+      void maybeSend();
+    }
     return send(res, 200, { ok: true });
   }
   if (p === "/api/cancel") {
-    const n = notes.find((x) => x.id === body.id && (x.status === "queued" || x.status === "failed"));
+    const n = notes.find((x) => x.id === body.id && ["preparing", "queued", "failed"].includes(x.status));
     if (n) {
       notes = notes.filter((x) => x !== n);
       notesChanged();
@@ -486,10 +607,325 @@ async function handle(req, res) {
     return send(res, 200, { ok: true });
   }
   if (p === "/api/settings") {
-    if (body.agent && BIN[body.agent]) settings.agent = body.agent;
-    if (typeof body.model === "string" && models.some((m) => m.id === body.model)) settings.model = body.model;
+    if (body.agent && BIN[body.agent]) {
+      settings.agent = body.agent;
+      const list = modelsFor(settings.agent);
+      if (list.length && !list.some((m) => m.id === settings.model)) {
+        settings.model = (list.find((m) => /medium|free/i.test(m.id)) ?? list[0])?.id ?? null;
+      }
+    }
+    if (typeof body.model === "string" && modelsFor(settings.agent).some((m) => m.id === body.model)) settings.model = body.model;
     void saveSettings();
     broadcast("settings", settingsPayload());
+    return send(res, 200, { ok: true });
+  }
+  if (p === "/api/edl/range") {
+    const video = String(body.video ?? edl?.video ?? project.videos[0]?.path ?? "");
+    const dur = Number(body.duration) || edl?.duration || 0;
+    if (!video || !dur) return send(res, 400, { error: "No active video." });
+    if (!edl || edl.video !== video) edl = initEdl(video, dur);
+    pushUndo(edl);
+    edl = applyRangeAction(edl, body.start, body.end, body.action, body.speed, body.label);
+    await saveEdl(ROOT, edl);
+    broadcast("edl", edl);
+    broadcast("history", historyPayload());
+    return send(res, 200, { ok: true, edl });
+  }
+  if (p === "/api/edl/overlay") {
+    const video = String(body.video ?? edl?.video ?? project.videos[0]?.path ?? "");
+    const dur = Number(body.duration) || edl?.duration || 0;
+    if (!video || !dur) return send(res, 400, { error: "No active video." });
+    if (!edl || edl.video !== video) edl = initEdl(video, dur);
+    edl.overlays = edl.overlays ?? [];
+    if (body.removeId) {
+      pushUndo(edl);
+      edl.overlays = edl.overlays.filter((x) => x.id !== body.removeId);
+    } else if (body.moveId && Number.isFinite(body.time)) {
+      const target = edl.overlays.find((x) => x.id === body.moveId);
+      if (target) {
+        pushUndo(edl);
+        target.time = Math.max(0, Math.min(dur, Number(body.time)));
+        edl.overlays.sort((a, b) => a.time - b.time);
+      }
+    } else if (body.path && Number.isFinite(body.time)) {
+      pushUndo(edl);
+      const ovlPath = String(body.path);
+      const ovlDur = Math.max(0.5, Math.min(dur, Number(body.clipDuration) || 4));
+      edl.overlays.push({
+        id: `o${Date.now().toString(36)}${randomBytes(2).toString("hex")}`,
+        time: Math.max(0, Math.min(dur, Number(body.time))),
+        duration: ovlDur,
+        path: ovlPath,
+        label: body.label || path.basename(ovlPath),
+        kind: /\.gif$/i.test(ovlPath) ? "gif" : /\.(mp4|mov|webm|m4v)$/i.test(ovlPath) ? "video" : "image",
+      });
+      edl.overlays.sort((a, b) => a.time - b.time);
+    }
+    await saveEdl(ROOT, edl);
+    broadcast("edl", edl);
+    broadcast("history", historyPayload());
+    return send(res, 200, { ok: true, edl });
+  }
+  if (p === "/api/edl/reset") {
+    const video = String(body.video ?? edl?.video ?? project.videos[0]?.path ?? "");
+    const dur = Number(body.duration) || edl?.duration || 0;
+    pushUndo(edl);
+    edl = video && dur ? await saveEdl(ROOT, initEdl(video, dur)) : null;
+    broadcast("edl", edl);
+    broadcast("history", historyPayload());
+    return send(res, 200, { ok: true, edl });
+  }
+  if (p === "/api/edl/undo") {
+    if (!undoStack.length) return send(res, 200, { ok: false, edl, history: historyPayload() });
+    if (edl) redoStack.push(JSON.parse(JSON.stringify(edl)));
+    edl = await saveEdl(ROOT, undoStack.pop());
+    broadcast("edl", edl);
+    broadcast("history", historyPayload());
+    return send(res, 200, { ok: true, edl, history: historyPayload() });
+  }
+  if (p === "/api/edl/redo") {
+    if (!redoStack.length) return send(res, 200, { ok: false, edl, history: historyPayload() });
+    if (edl) undoStack.push(JSON.parse(JSON.stringify(edl)));
+    edl = await saveEdl(ROOT, redoStack.pop());
+    broadcast("edl", edl);
+    broadcast("history", historyPayload());
+    return send(res, 200, { ok: true, edl, history: historyPayload() });
+  }
+  if (p === "/api/edl/snapshot") {
+    if (!edl) return send(res, 400, { error: "No EDL to snapshot." });
+    const prev = edlVersions[0]?.edl ?? null;
+    edlVersions = await saveEdlVersion(ROOT, edl, String(body.label || "Manual snapshot"));
+    if (edlVersions[0]) edlVersions[0].diff = edlDiff(prev, edl);
+    const list = edlVersions.map(({ id, name, label, createdAt, diff }) => ({ id, name, label, createdAt, diff }));
+    broadcast("versions", list);
+    return send(res, 200, { ok: true, versions: list });
+  }
+  if (p === "/api/edl/revert") {
+    const v = edlVersions.find((x) => x.id === body.id);
+    if (!v) return send(res, 404, { error: "Version not found." });
+    pushUndo(edl);
+    edl = await saveEdl(ROOT, v.edl);
+    broadcast("edl", edl);
+    broadcast("history", historyPayload());
+    return send(res, 200, { ok: true, edl });
+  }
+  if (p === "/api/checks") {
+    const video = String(body.video ?? edl?.video ?? project.videos[0]?.path ?? "");
+    const dur = Number(body.duration) || edl?.duration || analysis?.duration || 0;
+    return send(res, 200, runChecks({ video, duration: dur, edl, analysis }));
+  }
+  if (p === "/api/capture-frame") {
+    const id = `thumb-${Date.now().toString(36)}`;
+    const picture = await savePicture(ROOT, id, body.picture);
+    if (!picture) return send(res, 400, { error: "Invalid frame image." });
+    return send(res, 200, { ok: true, picture });
+  }
+  if (p === "/api/thumbs/extract") {
+    const video = String(body.video ?? edl?.video ?? project.videos[0]?.path ?? "");
+    if (!video) return send(res, 400, { error: "No video selected." });
+    const cands = await extractCandidateFrames(ROOT, video, analysis, 6);
+    const all = await listThumbs(ROOT);
+    broadcast("thumbs", all);
+    return send(res, 200, { ok: true, candidates: cands, thumbs: all });
+  }
+  if (p === "/api/thumbs/save") {
+    const saved = await saveThumb(ROOT, body.label, body.picture);
+    if (!saved) return send(res, 400, { error: "Invalid thumbnail image." });
+    const all = await listThumbs(ROOT);
+    broadcast("thumbs", all);
+    return send(res, 200, { ok: true, saved, thumbs: all });
+  }
+  if (p === "/api/studio/save") {
+    const kind = body.kind === "research" ? "research" : "scripts";
+    const doc = await saveDoc(ROOT, kind, body.doc ?? {});
+    const list = await listDocs(ROOT, kind);
+    broadcast("studio", { kind, list });
+    return send(res, 200, { ok: true, doc, list });
+  }
+  if (p === "/api/studio/delete") {
+    const kind = body.kind === "research" ? "research" : "scripts";
+    await deleteDoc(ROOT, kind, body.id);
+    const list = await listDocs(ROOT, kind);
+    broadcast("studio", { kind, list });
+    return send(res, 200, { ok: true, list });
+  }
+  if (p === "/api/audio/upload") {
+    const saved = await saveAudioFile(ROOT, body.filename, body.dataUrl);
+    if (!saved) return send(res, 400, { error: "Invalid audio file." });
+    const list = await listAudio(ROOT);
+    broadcast("audio", list);
+    return send(res, 200, { ok: true, saved, audioFiles: list });
+  }
+  if (p === "/api/audio/tts") {
+    const saved = await generateLocalTts(ROOT, body.text, body.rate);
+    const list = await listAudio(ROOT);
+    broadcast("audio", list);
+    return send(res, 200, { ok: true, saved, audioFiles: list });
+  }
+  if (p === "/api/autopilot/scan") {
+    return send(res, 200, { ok: true, files: await scanWatchFolder(String(body.folder || ROOT)) });
+  }
+  if (p === "/api/autopilot/start") {
+    return send(res, 200, { ok: true, autopilot: autopilot.enqueue(Array.isArray(body.items) ? body.items : []) });
+  }
+  if (p === "/api/autopilot/stop") {
+    return send(res, 200, { ok: true, autopilot: autopilot.stop() });
+  }
+  if (p === "/api/autopilot/clear") {
+    return send(res, 200, { ok: true, autopilot: autopilot.clearDone() });
+  }
+  if (p === "/api/kits/save") {
+    const kit = await saveCustomKit(ROOT, body.kit ?? {});
+    const kits = await listKits(ROOT);
+    broadcast("kits", kits);
+    return send(res, 200, { ok: true, kit, kits });
+  }
+  if (p === "/api/kits/apply") {
+    const resKit = await applyKitToProject(ROOT, body.id);
+    await rescan();
+    broadcast("project", projectPayload());
+    return send(res, 200, { ok: true, ...resKit });
+  }
+  if (p === "/api/edl/sfx") {
+    const video = String(body.video ?? edl?.video ?? project.videos[0]?.path ?? "");
+    const dur = Number(body.duration) || edl?.duration || 0;
+    if (!video || !dur) return send(res, 400, { error: "No active video." });
+    if (!edl || edl.video !== video) edl = initEdl(video, dur);
+    edl.sfx = edl.sfx ?? [];
+    if (body.removeId) {
+      pushUndo(edl);
+      edl.sfx = edl.sfx.filter((x) => x.id !== body.removeId);
+    } else if (body.moveId && Number.isFinite(body.time)) {
+      const target = edl.sfx.find((x) => x.id === body.moveId);
+      if (target) {
+        pushUndo(edl);
+        target.time = Math.max(0, Math.min(dur, Number(body.time)));
+        edl.sfx.sort((a, b) => a.time - b.time);
+      }
+    } else if ((SFX_PRESETS[body.preset] || resolveSoundFile(body.preset) || body.filePath) && Number.isFinite(body.time)) {
+      pushUndo(edl);
+      edl.sfx.push({
+        id: `x${Date.now().toString(36)}${randomBytes(2).toString("hex")}`,
+        time: Math.max(0, Math.min(dur, Number(body.time))),
+        preset: body.preset || null,
+        filePath: body.filePath || null,
+        volume: Number(body.volume) || 0.9,
+        label: body.label || SFX_PRESETS[body.preset]?.label || String(body.preset).replace(/^pack:/, "") || "Audio",
+      });
+      edl.sfx.sort((a, b) => a.time - b.time);
+    }
+    await saveEdl(ROOT, edl);
+    broadcast("edl", edl);
+    broadcast("history", historyPayload());
+    return send(res, 200, { ok: true, edl });
+  }
+  if (p === "/api/edl/overlay") {
+    const video = String(body.video ?? edl?.video ?? project.videos[0]?.path ?? "");
+    const dur = Number(body.duration) || edl?.duration || 0;
+    if (!video || !dur) return send(res, 400, { error: "No active video." });
+    if (!edl || edl.video !== video) edl = initEdl(video, dur);
+    edl.overlays = edl.overlays ?? [];
+    if (body.removeId) {
+      pushUndo(edl);
+      edl.overlays = edl.overlays.filter((x) => x.id !== body.removeId);
+    } else if (body.moveId && Number.isFinite(body.time)) {
+      const target = edl.overlays.find((x) => x.id === body.moveId);
+      if (target) {
+        pushUndo(edl);
+        target.time = Math.max(0, Math.min(dur, Number(body.time)));
+        edl.overlays.sort((a, b) => a.time - b.time);
+      }
+    } else if (body.path && Number.isFinite(body.time)) {
+      pushUndo(edl);
+      const ovlPath = String(body.path);
+      const ovlDur = Math.max(0.5, Math.min(dur, Number(body.clipDuration) || 4));
+      edl.overlays.push({
+        id: `o${Date.now().toString(36)}${randomBytes(2).toString("hex")}`,
+        time: Math.max(0, Math.min(dur, Number(body.time))),
+        duration: ovlDur,
+        path: ovlPath,
+        label: body.label || path.basename(ovlPath),
+        kind: /\.gif$/i.test(ovlPath) ? "gif" : /\.(mp4|mov|webm|m4v)$/i.test(ovlPath) ? "video" : "image",
+      });
+      edl.overlays.sort((a, b) => a.time - b.time);
+    }
+    await saveEdl(ROOT, edl);
+    broadcast("edl", edl);
+    broadcast("history", historyPayload());
+    return send(res, 200, { ok: true, edl });
+  }
+  if (p === "/api/analyze") {
+    const video = String(body.video ?? project.videos[0]?.path ?? "");
+    if (!video) return send(res, 400, { error: "No video selected." });
+    if (analyzing) return send(res, 409, { error: "Analysis already running." });
+    analyzing = true;
+    void (async () => {
+      try {
+        if (!analysis || analysis.video !== video || body.force) {
+          analysis = await analyzeVideo(ROOT, video, (prog) => broadcast("analyze", prog));
+        }
+        broadcast("analysis", { video: analysis.video, duration: analysis.duration, heatmap: analysis.heatmap });
+        if (body.autoEdit) {
+          pushUndo(edl);
+          if (edl) {
+            const prev = edlVersions[0]?.edl ?? null;
+            edlVersions = await saveEdlVersion(ROOT, edl, "Before Auto-Edit");
+            if (edlVersions[0]) edlVersions[0].diff = edlDiff(prev, edl);
+            broadcast("versions", edlVersions.map(({ id, name, label, createdAt, diff }) => ({ id, name, label, createdAt, diff })));
+          }
+          edl = autoGenerateEdl(analysis, { targetMinutes: Number(body.targetMinutes) || 15, speedFactor: Number(body.speedFactor) || 4 });
+          await saveEdl(ROOT, edl);
+          broadcast("edl", edl);
+          broadcast("history", historyPayload());
+          if ((await listThumbs(ROOT)).length < 2) {
+            await extractCandidateFrames(ROOT, video, analysis, 2).catch(() => {});
+            broadcast("thumbs", await listThumbs(ROOT));
+          }
+        }
+      } catch (e) {
+        broadcast("analyze", { stage: "error", error: e.message });
+      } finally {
+        analyzing = false;
+      }
+    })();
+    return send(res, 200, { ok: true });
+  }
+  if (p === "/api/render") {
+    if (activeRender) return send(res, 409, { error: "A render is already in progress." });
+    const video = String(body.video ?? edl?.video ?? project.videos[0]?.path ?? "");
+    const dur = Number(body.duration) || edl?.duration || 0;
+    if (!video || !dur) return send(res, 400, { error: "No video to render." });
+    if (!edl || edl.video !== video) edl = initEdl(video, dur);
+    renderInfo = { active: true, stage: "Starting render", pct: 0, error: null, lastFile: null };
+    broadcast("render", renderStatus());
+    const job = startRender({
+      root: ROOT,
+      edl,
+      options: body.options ?? {},
+      onProgress: (prog) => {
+        renderInfo = { ...renderInfo, ...prog };
+        broadcast("render", renderStatus());
+      },
+    });
+    activeRender = job;
+    void job.done
+      .then(async (res) => {
+        renderInfo = { active: false, stage: "Done", pct: 100, error: null, lastFile: res.file };
+        await rescan();
+        broadcast("project", projectPayload());
+        broadcast("render", renderStatus());
+      })
+      .catch((e) => {
+        renderInfo = { active: false, stage: "Error", pct: 0, error: e.message, lastFile: null };
+        broadcast("render", renderStatus());
+      })
+      .finally(() => {
+        activeRender = null;
+      });
+    return send(res, 200, { ok: true });
+  }
+  if (p === "/api/render/stop") {
+    activeRender?.stop();
     return send(res, 200, { ok: true });
   }
   return send(res, 404, { error: "Unknown." });
@@ -503,12 +939,34 @@ const server = http.createServer((req, res) => {
   });
 });
 
+// Only compositions, their assets and the runtime; no API, no token, no state.
+const previewServer = http.createServer((req, res) => {
+  const url = new URL(req.url, `http://127.0.0.1:${PREVIEW_PORT}`);
+  if (String(req.headers.host ?? "") !== `127.0.0.1:${PREVIEW_PORT}`) return send(res, 403, "Forbidden", "text/plain");
+  serveProject(req, res, url).catch((e) => {
+    console.error(e);
+    if (!res.headersSent) send(res, 500, { error: "Something went wrong." });
+    else res.end();
+  });
+});
+
 function listen(port) {
   return new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(port, "127.0.0.1", () => {
       server.off("error", reject);
       resolve(port);
+    });
+  });
+}
+
+function listenPreview() {
+  return new Promise((resolve, reject) => {
+    previewServer.once("error", reject);
+    previewServer.listen(0, "127.0.0.1", () => {
+      previewServer.off("error", reject);
+      PREVIEW_PORT = previewServer.address().port;
+      resolve(PREVIEW_PORT);
     });
   });
 }
@@ -554,6 +1012,12 @@ for (let i = 0; i < 20; i++) {
     }
   }
 }
+try {
+  await listenPreview();
+} catch (e) {
+  console.error(`Couldn't open the preview port: ${e.message}`);
+  process.exit(1);
+}
 await mkdir(path.join(ROOT, NOTES_DIR), { recursive: true });
 await writeFile(path.join(ROOT, NOTES_DIR, ".gitignore"), "*\n").catch(() => {});
 await writeFile(path.join(ROOT, NOTES_DIR, "server.json"), JSON.stringify({ port: PORT, pid: process.pid })).catch(() => {});
@@ -567,7 +1031,7 @@ setInterval(() => {}, 1 << 30);
 const url = `http://127.0.0.1:${PORT}/`;
 console.log(`${NAME} is open: ${url}`);
 console.log(`Project: ${ROOT}`);
-console.log(`AI: ${[BIN.claude && "Claude Code", BIN.opencode && "OpenCode"].filter(Boolean).join(" and ") || "none found (the window plays videos, but notes can't be sent)"}`);
+console.log(`AI: ${[BIN.antigravity && "Antigravity (Gemini)", BIN.claude && "Claude Code", BIN.opencode && "OpenCode"].filter(Boolean).join(", ") || "none found (the window plays videos, but notes can't be sent)"}`);
 openBrowser(url);
 
 const shutdown = () => {

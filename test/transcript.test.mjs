@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { parseLine, summarize, describeTool, LITE_MARK } from "../lib/transcript.mjs";
 import { buildMessage, clock } from "../lib/notes.mjs";
-import { safeJoin } from "../lib/project.mjs";
+import { safeJoin, isServable } from "../lib/project.mjs";
 import { claudeArgs, encodeProjectDir, readLimit } from "../lib/agents/claude.mjs";
 import { partEvents } from "../lib/agents/opencode.mjs";
 import { locate, parseDescription } from "../lib/locate.mjs";
@@ -91,11 +91,22 @@ test("the message Claude gets for notes", () => {
 });
 
 test("files are only served from inside the project", () => {
-  const root = "/tmp/proj";
-  assert.equal(safeJoin(root, "a/b.mp4"), "/tmp/proj/a/b.mp4");
+  const root = pathMod.resolve(pathMod.sep, "tmp", "proj");
+  assert.equal(safeJoin(root, "a/b.mp4"), pathMod.join(root, "a", "b.mp4"));
   assert.equal(safeJoin(root, "../etc/passwd"), null);
   assert.equal(safeJoin(root, "a/../../x"), null);
   assert.equal(encodeProjectDir("/Users/me/My Videos"), "-Users-me-My-Videos");
+});
+
+test("hidden project files are not served, except the frame pictures the window wrote", () => {
+  assert.equal(isServable("index.html"), true);
+  assert.equal(isServable("renders/final.mp4"), true);
+  assert.equal(isServable(".final-phase-lite/frames/n1.png"), true);
+  assert.equal(isServable(".final-phase-lite/notes.json"), false);
+  assert.equal(isServable(".final-phase-lite/settings.json"), false);
+  assert.equal(isServable(".git/config"), false);
+  assert.equal(isServable(".env"), false);
+  assert.equal(isServable("node_modules/pkg/index.js"), false);
 });
 
 test("a session run from the window ends its turn on Claude's last message", () => {
