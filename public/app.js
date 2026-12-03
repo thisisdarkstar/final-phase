@@ -2239,6 +2239,34 @@ if ($("giphyKeyInput")) $("giphyKeyInput").value = localStorage.getItem("fpl_gip
 $("giphyKeyInput")?.addEventListener("change", (e) => {
   localStorage.setItem("fpl_giphy_key", (e.target.value || "").trim());
 });
+function bindOverlayCardPreview(container) {
+  container?.querySelectorAll(".ovl-card").forEach((card) => {
+    const thumb = card.querySelector(".ovl-thumb");
+    const img = thumb?.querySelector("img");
+    if (!thumb || !img) return;
+    if (!thumb.querySelector(".ovl-hover-pill")) {
+      const pill = document.createElement("span");
+      pill.className = "ovl-hover-pill";
+      pill.textContent = card.dataset.kind === "gif" ? "↻ Replay · Click Zoom" : "🔍 Preview";
+      thumb.appendChild(pill);
+    }
+    card.addEventListener("mouseenter", () => {
+      if (card.dataset.kind !== "gif") return;
+      const src = img.dataset.src || img.src;
+      img.dataset.src = src;
+      img.src = "";
+      img.src = src;
+    });
+    thumb.addEventListener("click", () => {
+      $("sampleTitle").textContent = card.querySelector("h4")?.textContent || "Overlay Preview";
+      try { $("sampleVideo").pause(); } catch {}
+      $("sampleVideo").hidden = true;
+      $("sampleImg").hidden = false;
+      $("sampleImg").src = img.dataset.src || img.src;
+      $("sampleModal").hidden = false;
+    });
+  });
+}
 async function runOverlaySearch() {
   const btn = $("ovlSearchBtn");
   const box = $("ovlSearchResults");
@@ -2258,7 +2286,7 @@ async function runOverlaySearch() {
     box.innerHTML = items.length
       ? items
           .map(
-            (it, i) => `<div class="ovl-card">
+            (it, i) => `<div class="ovl-card" data-kind="${it.kind === "gif" ? "gif" : "image"}">
               <div class="ovl-thumb"><img src="${esc(it.thumbUrl || it.url)}" loading="lazy" alt="${esc(it.title)}" /></div>
               <div class="ovl-meta">
                 <span class="meta">${esc(it.source || "MEME")} · ${it.kind === "gif" ? "GIF" : "IMG"}</span>
@@ -2290,6 +2318,7 @@ async function runOverlaySearch() {
         }
       }),
     );
+    bindOverlayCardPreview(box);
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -2375,7 +2404,7 @@ function renderOverlaysView() {
     pEl.innerHTML = allProj.length
       ? allProj
           .map(
-            (o) => `<div class="ovl-card">
+            (o) => `<div class="ovl-card" data-kind="${o.kind === "gif" ? "gif" : "image"}">
               <div class="ovl-thumb"><img src="/p/${encPath(o.path)}" loading="lazy" alt="${esc(o.name || base(o.path))}" /></div>
               <div class="ovl-meta">
                 <span class="meta">${o.kind === "gif" ? "GIF" : "IMAGE"}</span>
@@ -2395,6 +2424,7 @@ function renderOverlaysView() {
         toast(`Placed ${b.dataset.lbl} on Overlays at ${fmt(S.t)}`, null, null, 3000);
       }),
     );
+    bindOverlayCardPreview(pEl);
   }
 }
 
