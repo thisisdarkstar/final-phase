@@ -6,28 +6,11 @@ A local-first, AI-assisted video editing studio that runs on your machine with *
 
 ## Studio UI Overview
 
-```text
-+---------------------------------------------------------------------------------------------------+
-|  Final Phase  [Project / Session]   (Editor | Styles)   [Undo] [Redo] [History] [Thumbs] [Export] |
-+----+------------------+----------------------------------------------------+----------------------+
-|    |                  |  [Live preview] [Video v]       [Wipe] [Cap] [FS]  |  Your AI   Checks    |
-| Ed |  Assets          |  +---+------------------------------------------+  |  AI: Agy | Claude    |
-| Th |  - HTML Live     |  | V |                                          |  |  Model: ...          |
-| Sc |  - Videos (+PiP) |  | O |         Stage / Video Player             |  |  [Before/After Wipe] |
-| Re |  - GIFs (+Ovl)   |  | / |      (Circle / Arrow / Hand-Edit)        |  |                      |
-| Vo |  - Audio (+Aud)  |  | X |                                          |  |  Live AI Steps,      |
-| Au |                  |  +---+------------------------------------------+  |  Checklist & Cost    |
-| St |  Versions (V+)   |  0:31.4 / 16:47.8  <  (>)  >  [Loop][1x][Auto-Edit]|                      |
-|    |  - Diff & Revert |  [Snap][In][Out] [Cut][4x][2x][1x] [SFX v][+SFX]   |  Quick Chips:        |
-|    |                  +----------------------------------------------------+  [Cut dead air] ...   |
-|    |                  | Time   | 0:00    2:00    4:00    ...       16:00 |  [Ask or circle...]  |
-|    |                  | Video  | [CUT][  Keep  ][ 4x ][CUT][   Keep    ] |                      |
-|    |                  | Audio  | ||| |||| ||| [♪ whoosh] |||| ||||| |||| |                      |
-|    |                  | Overlays| [GIF meme.gif]   (o)       [IMG pop]   |                      |
-|    |                  | Effects| [⚡ 4x]   |      [⚡ 4x]     • (SFX)    |                      |
-|    |                  | Notes  |   (•)                    (•)            |                      |
-+----+------------------+----------------------------------------------------+----------------------+
-```
+### Editor & 5-Track Timeline (`Video · Audio · Overlays · Effects · Notes`)
+![Final Phase Studio Editor](docs/screenshots/studio-editor.png)
+
+### Styles, Kits & Living Looks
+![Styles, Kits & Living Looks](docs/screenshots/studio-styles.png)
 
 ---
 
