@@ -41,8 +41,7 @@ const VERSION = "0.1.0";
 
 // ---- arguments ----
 const { folder, port: START_PORT, open: OPEN_BROWSER } = parseArgs(process.argv.slice(2));
-// The folder's real path (no symlinks), as Claude Code and OpenCode record it.
-const ROOT = (() => {
+const RAW_TARGET = (() => {
   const p = path.resolve(folder ?? process.cwd());
   try {
     return realpathSync(p);
@@ -50,14 +49,21 @@ const ROOT = (() => {
     return p;
   }
 })();
-const TOKEN = randomBytes(18).toString("hex");
-
+let ROOT = RAW_TARGET;
+let TARGET_VIDEO = null;
 try {
-  if (!(await stat(ROOT)).isDirectory()) throw new Error();
+  const st = await stat(RAW_TARGET);
+  if (st.isFile() && VIDEO_EXT.test(RAW_TARGET)) {
+    ROOT = path.dirname(RAW_TARGET);
+    TARGET_VIDEO = path.basename(RAW_TARGET);
+  } else if (!st.isDirectory()) {
+    throw new Error();
+  }
 } catch {
-  console.error(`That folder doesn't exist: ${ROOT}`);
+  console.error(`That folder or video file doesn't exist: ${RAW_TARGET}`);
   process.exit(1);
 }
+const TOKEN = randomBytes(18).toString("hex");
 
 // ---- live updates to the window (server-sent events) ----
 const clients = new Set();
@@ -82,10 +88,13 @@ async function rescan() {
   const { entries, videos, overlays, audio } = await scanProject(ROOT);
   const entryInfo = {};
   for (const e of entries) entryInfo[e] = await compositionInfo(path.join(ROOT, ...e.split("/")));
+  const filteredVideos = TARGET_VIDEO
+    ? videos.filter((v) => v.path === TARGET_VIDEO || (renderInfo.lastFile && v.path === renderInfo.lastFile))
+    : videos;
   // A video still being written (a render in progress) shows up once it has stopped growing.
   const now = Date.now();
-  const settled = videos.filter((v) => now - v.mtime > 2500);
-  if (settled.length < videos.length) {
+  const settled = filteredVideos.filter((v) => now - v.mtime > 2500);
+  if (settled.length < filteredVideos.length) {
     clearTimeout(scanTimer);
     scanTimer = setTimeout(() => void rescan().then(() => broadcast("project", projectPayload())), 3000);
   }
@@ -271,8 +280,9 @@ async function checkLocalContext(model) {
 const saveSettings = () => mkdir(path.dirname(SETTINGS_FILE), { recursive: true }).then(() => writeFile(SETTINGS_FILE, JSON.stringify({ agent: settings.agent, model: settings.model, agyAutoApprove: !!settings.agyAutoApprove }))).catch(() => {});
 
 // ---- EDL timeline, analysis & native render ----
-let edl = await loadEdl(ROOT);
-let edlVersions = await loadEdlVersions(ROOT, edl?.video ?? null);
+let activeVideo = TARGET_VIDEO ?? null;
+let edl = await loadEdl(ROOT, activeVideo);
+let edlVersions = await loadEdlVersions(ROOT, edl?.video ?? activeVideo);
 const undoByVideo = new Map();
 const redoByVideo = new Map();
 const activeVideoKey = () => edl?.video || "__default__";
@@ -297,7 +307,7 @@ function pushUndo(prev) {
   redoByVideo.get(k).length = 0;
 }
 const historyPayload = () => ({ canUndo: curUndo().length > 0, canRedo: curRedo().length > 0 });
-let analysis = await loadAnalysis(ROOT, edl?.video ?? null);
+let analysis = await loadAnalysis(ROOT, edl?.video ?? activeVideo);
 let analyzing = false;
 let activeRender = null;
 let renderInfo = { active: false, stage: "", pct: 0, error: null, lastFile: null };
@@ -338,6 +348,9 @@ try {
 
 async function buildAgentContext(lean = false) {
   const lines = ["[Studio Project Context]"];
+  const focusVideo = TARGET_VIDEO ?? activeVideo ?? edl?.video ?? project.videos[0]?.path;
+  if (TARGET_VIDEO) lines.push(`Target Episode (ONLY edit/analyze this file; ignore any other videos in the folder): "${TARGET_VIDEO}"`);
+  else if (focusVideo) lines.push(`Active Video: "${focusVideo}"`);
   if (project.entries.length) lines.push(`Compositions: ${project.entries.slice(0, 6).join(", ")}`);
   if (project.videos.length) lines.push(`Videos: ${project.videos.slice(0, 6).map((v) => v.path).join(", ")}`);
   if (edl?.video) {
@@ -602,7 +615,7 @@ async function handle(req, res) {
   if (host !== `127.0.0.1:${PORT}` && host !== `localhost:${PORT}`) return send(res, 403, "Forbidden", "text/plain");
   const p = url.pathname;
 
-  if (p === "/ping") return send(res, 200, { name: NAME, root: ROOT });
+  if (p === "/ping") return send(res, 200, { name: NAME, root: ROOT, targetVideo: TARGET_VIDEO });
   if (p === "/" || p === "/index.html") {
     const html = (await readFile(path.join(HERE, "public", "index.html"), "utf8"))
       .replaceAll("%%TOKEN%%", TOKEN)
@@ -723,6 +736,7 @@ async function handle(req, res) {
   if (p === "/api/project/select") {
     const video = validRelPath(body.video, VIDEO_EXT);
     if (!video) return send(res, 400, { error: "Invalid video path." });
+    activeVideo = video;
     edl = await loadEdl(ROOT, video);
     edlVersions = await loadEdlVersions(ROOT, video);
     analysis = await loadAnalysis(ROOT, video);
@@ -1164,7 +1178,7 @@ async function existing() {
     const info = JSON.parse(await readFile(path.join(ROOT, NOTES_DIR, "server.json"), "utf8"));
     const r = await fetch(`http://127.0.0.1:${info.port}/ping`, { signal: AbortSignal.timeout(800) });
     const j = await r.json();
-    return j.root === ROOT ? info.port : null;
+    return j.root === ROOT && (j.targetVideo ?? null) === (TARGET_VIDEO ?? null) ? info.port : null;
   } catch {
     return null;
   }
