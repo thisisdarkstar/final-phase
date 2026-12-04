@@ -1,7 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { initEdl, applyRangeAction, effectiveDuration, autoGenerateEdl } from "../lib/edl.mjs";
-import { atempoChain, mapRawTimeToOutput } from "../lib/render.mjs";
+import { initEdl, applyRangeAction, effectiveDuration, autoGenerateEdl, loadEdl, saveEdl, videoKey } from "../lib/edl.mjs";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { atempoChain, mapOverlayInterval, mapRawTimeToOutput } from "../lib/render.mjs";
 
 test("applyRangeAction splits and merges contiguous EDL segments cleanly", () => {
   let edl = initEdl("demo.mp4", 120);
@@ -45,4 +48,36 @@ test("mapRawTimeToOutput maps timestamps across cuts and speedups", () => {
   assert.equal(mapRawTimeToOutput(segs, 5), null);
   assert.equal(mapRawTimeToOutput(segs, 20), 10);
   assert.equal(mapRawTimeToOutput(segs, 50), 25);
+});
+
+test("mapOverlayInterval maps overlay duration across cuts and speedups", () => {
+  const segs = [
+    { start: 0, end: 10, action: "cut", speed: 1 },
+    { start: 10, end: 30, action: "keep", speed: 1 },
+    { start: 30, end: 70, action: "speed", speed: 4 },
+  ];
+  assert.equal(mapOverlayInterval(segs, 2, 4), null);
+  const keepOv = mapOverlayInterval(segs, 15, 5);
+  assert.deepEqual(keepOv, { outStart: 5, outEnd: 10 });
+  const spdOv = mapOverlayInterval(segs, 30, 8);
+  assert.deepEqual(spdOv, { outStart: 20, outEnd: 22 });
+});
+
+test("saveEdl and loadEdl isolate multiple videos cleanly in the same project", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "fpl-multi-"));
+  try {
+    assert.notEqual(videoKey("Episode_1.mp4"), videoKey("Episode_2.mp4"));
+    const e1 = applyRangeAction(initEdl("Episode_1.mp4", 60), 0, 10, "cut", 1);
+    const e2 = applyRangeAction(initEdl("Episode_2.mp4", 90), 10, 30, "speed", 4);
+    await saveEdl(dir, e1);
+    await saveEdl(dir, e2);
+    const r1 = await loadEdl(dir, "Episode_1.mp4");
+    const r2 = await loadEdl(dir, "Episode_2.mp4");
+    assert.equal(r1.duration, 60);
+    assert.equal(r1.segments[0].action, "cut");
+    assert.equal(r2.duration, 90);
+    assert.equal(r2.segments[1].action, "speed");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

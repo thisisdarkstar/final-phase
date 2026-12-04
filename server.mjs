@@ -14,7 +14,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { summarize } from "./lib/transcript.mjs";
 import {
-  scanProject, compositionInfo, pinnedHyperframes, safeJoin, isServable, HIDDEN_WORK, VIDEO_EXT,
+  scanProject, compositionInfo, pinnedHyperframes, safeJoin, isServable, HIDDEN_WORK, VIDEO_EXT, OVERLAY_EXT, AUDIO_EXT,
 } from "./lib/project.mjs";
 import * as claude from "./lib/agents/claude.mjs";
 import * as oc from "./lib/agents/opencode.mjs";
@@ -23,7 +23,7 @@ import * as agy from "./lib/agents/antigravity.mjs";
 import { buildMessage, loadNotes, saveNotes, savePicture, snapshotFrame, NOTES_DIR } from "./lib/notes.mjs";
 import { locate } from "./lib/locate.mjs";
 import { parseArgs } from "./lib/args.mjs";
-import { loadEdl, saveEdl, initEdl, applyRangeAction, autoGenerateEdl, loadEdlVersions, saveEdlVersion, edlDiff } from "./lib/edl.mjs";
+import { loadEdl, saveEdl, initEdl, applyRangeAction, autoGenerateEdl, loadEdlVersions, saveEdlVersion, edlDiff, effectiveDuration, videoKey } from "./lib/edl.mjs";
 import { loadAnalysis, analyzeVideo } from "./lib/analyze.mjs";
 import { startRender, SFX_PRESETS } from "./lib/render.mjs";
 import { runChecks } from "./lib/checks.mjs";
@@ -63,10 +63,16 @@ try {
 const clients = new Set();
 function broadcast(type, data) {
   const msg = `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
-  for (const res of clients) res.write(msg);
+  for (const res of clients) {
+    if (res.writableEnded) { clients.delete(res); continue; }
+    try { res.write(msg); } catch { clients.delete(res); }
+  }
 }
 setInterval(() => {
-  for (const res of clients) res.write(": still here\n\n");
+  for (const res of clients) {
+    if (res.writableEnded) { clients.delete(res); continue; }
+    try { res.write(": still here\n\n"); } catch { clients.delete(res); }
+  }
 }, 20000).unref();
 
 // ---- the project: compositions and videos ----
@@ -203,11 +209,12 @@ async function watchSessions() {
 
 // ---- which AI and model new messages use ----
 const SETTINGS_FILE = path.join(ROOT, NOTES_DIR, "settings.json");
-const settings = { agent: BIN.antigravity ? "antigravity" : BIN.claude ? "claude" : BIN.opencode ? "opencode" : "claude", model: null };
+const settings = { agent: BIN.antigravity ? "antigravity" : BIN.claude ? "claude" : BIN.opencode ? "opencode" : "claude", model: null, agyAutoApprove: true };
 try {
   const saved = JSON.parse(await readFile(SETTINGS_FILE, "utf8"));
   if (BIN[saved.agent]) settings.agent = saved.agent;
   if (typeof saved.model === "string") settings.model = saved.model;
+  if (typeof saved.agyAutoApprove === "boolean") settings.agyAutoApprove = saved.agyAutoApprove;
 } catch {}
 const modelsByAgent = { opencode: [], antigravity: [] };
 const modelsFor = (agent) => modelsByAgent[agent] ?? [];
@@ -261,33 +268,101 @@ async function checkLocalContext(model) {
     broadcast("settings", settingsPayload());
   }
 }
-const saveSettings = () => mkdir(path.dirname(SETTINGS_FILE), { recursive: true }).then(() => writeFile(SETTINGS_FILE, JSON.stringify({ agent: settings.agent, model: settings.model }))).catch(() => {});
+const saveSettings = () => mkdir(path.dirname(SETTINGS_FILE), { recursive: true }).then(() => writeFile(SETTINGS_FILE, JSON.stringify({ agent: settings.agent, model: settings.model, agyAutoApprove: !!settings.agyAutoApprove }))).catch(() => {});
 
 // ---- EDL timeline, analysis & native render ----
 let edl = await loadEdl(ROOT);
-let edlVersions = await loadEdlVersions(ROOT);
-const undoStack = [];
-const redoStack = [];
+let edlVersions = await loadEdlVersions(ROOT, edl?.video ?? null);
+const undoByVideo = new Map();
+const redoByVideo = new Map();
+const activeVideoKey = () => edl?.video || "__default__";
+const curUndo = () => {
+  const k = activeVideoKey();
+  if (!undoByVideo.has(k)) undoByVideo.set(k, []);
+  return undoByVideo.get(k);
+};
+const curRedo = () => {
+  const k = activeVideoKey();
+  if (!redoByVideo.has(k)) redoByVideo.set(k, []);
+  return redoByVideo.get(k);
+};
 function pushUndo(prev) {
   if (!prev) return;
-  undoStack.push(JSON.parse(JSON.stringify(prev)));
-  if (undoStack.length > 40) undoStack.shift();
-  redoStack.length = 0;
+  const k = prev.video || "__default__";
+  if (!undoByVideo.has(k)) undoByVideo.set(k, []);
+  if (!redoByVideo.has(k)) redoByVideo.set(k, []);
+  const u = undoByVideo.get(k);
+  u.push(JSON.parse(JSON.stringify(prev)));
+  if (u.length > 40) u.shift();
+  redoByVideo.get(k).length = 0;
 }
-const historyPayload = () => ({ canUndo: undoStack.length > 0, canRedo: redoStack.length > 0 });
-let analysis = await loadAnalysis(ROOT);
+const historyPayload = () => ({ canUndo: curUndo().length > 0, canRedo: curRedo().length > 0 });
+let analysis = await loadAnalysis(ROOT, edl?.video ?? null);
 let analyzing = false;
 let activeRender = null;
 let renderInfo = { active: false, stage: "", pct: 0, error: null, lastFile: null };
 const renderStatus = () => ({ ...renderInfo });
 const autopilot = createAutopilot({
   root: ROOT,
+  canStart: () => !analyzing && !activeRender,
   onState: (st) => broadcast("autopilot", st),
   onFinishedOne: async () => {
     await rescan();
     broadcast("project", projectPayload());
   },
 });
+await autopilot.init();
+
+// Watch .final-phase-lite/edl.json (and per-video edl.json) so direct AI agent edits sync live into memory & UI.
+let lastSelfEdlWrite = 0;
+let edlSyncTimer = null;
+const persistEdl = async (nextEdl) => {
+  lastSelfEdlWrite = Date.now();
+  return saveEdl(ROOT, nextEdl);
+};
+try {
+  watch(path.join(ROOT, NOTES_DIR), { recursive: true }, (_ev, file) => {
+    if (!file || Date.now() - lastSelfEdlWrite < 1200) return;
+    const rel = String(file).split(path.sep).join("/");
+    if (!rel.endsWith("edl.json")) return;
+    clearTimeout(edlSyncTimer);
+    edlSyncTimer = setTimeout(async () => {
+      const fresh = await loadEdl(ROOT, edl?.video ?? null);
+      if (fresh && JSON.stringify(fresh) !== JSON.stringify(edl)) {
+        edl = fresh;
+        broadcast("edl", edl);
+      }
+    }, 350);
+  });
+} catch {}
+
+async function buildAgentContext(lean = false) {
+  const lines = ["[Studio Project Context]"];
+  if (project.entries.length) lines.push(`Compositions: ${project.entries.slice(0, 6).join(", ")}`);
+  if (project.videos.length) lines.push(`Videos: ${project.videos.slice(0, 6).map((v) => v.path).join(", ")}`);
+  if (edl?.video) {
+    const segs = edl.segments ?? [];
+    const cuts = segs.filter((s) => s.action === "cut").length;
+    const spds = segs.filter((s) => s.action === "speed").length;
+    lines.push(`Active EDL (${edl.video}, raw=${edl.duration.toFixed(1)}s, edited=${effectiveDuration(edl).toFixed(1)}s): ${segs.length} segments (${cuts} cuts, ${spds} speedups), ${(edl.sfx ?? []).length} audio/SFX, ${(edl.overlays ?? []).length} overlays.`);
+    if (!lean && segs.length) {
+      lines.push(`EDL Segments sample: ${segs.slice(0, 10).map((s) => `[${s.start.toFixed(1)}-${s.end.toFixed(1)}s ${s.action}${s.action === "speed" ? ` ${s.speed}x` : ""}]`).join(" ")}`);
+    }
+    const edlDiskPath = `.final-phase-lite/videos/${videoKey(edl.video)}/edl.json`;
+    lines.push(`Non-destructive timeline edits can be written directly to "${edlDiskPath}" (contiguous segments [0, duration] with action keep|speed|cut, sfx[], overlays[]) and Studio reloads it live.`);
+  }
+  if (!lean && analysis?.windows?.length) {
+    const peaks = [...analysis.windows].sort((a, b) => (b.maxRms + b.vdiff * 0.4) - (a.maxRms + a.vdiff * 0.4)).slice(0, 5);
+    lines.push(`Top action moments (${analysis.video}): ${peaks.map((w) => `${w.t0.toFixed(0)}-${w.t1.toFixed(0)}s`).join(", ")}`);
+  }
+  if (!lean) {
+    const aud = [...(project.audio ?? []).slice(0, 5).map((a) => a.path), ...(await listAudio(ROOT)).slice(0, 5).map((a) => a.path)];
+    const ovl = [...(project.overlays ?? []).slice(0, 5).map((o) => o.path), ...(await listOverlays(ROOT)).slice(0, 5).map((o) => o.path)];
+    if (aud.length) lines.push(`Available Audio assets: ${aud.join(", ")}`);
+    if (ovl.length) lines.push(`Available Overlay/GIF assets: ${ovl.join(", ")}`);
+  }
+  return lines.join("\n");
+}
 
 // ---- sending notes ----
 let notes = await loadNotes(ROOT);
@@ -336,7 +411,9 @@ async function maybeSend() {
   const own = new Set(notes.map((n) => n.sessionId).filter(Boolean));
   const fork = !!resumeId && !own.has(resumeId);
   const model = agent === "opencode" || agent === "antigravity" ? settings.model || follow.model : null;
-  const prompt = buildMessage(ready);
+  const lean = agent === "opencode" && !!modelsFor("opencode").find((m) => m.id === model)?.local;
+  const studioContext = await buildAgentContext(lean).catch(() => "");
+  const prompt = buildMessage(ready, { context: studioContext });
   for (const n of ready) Object.assign(n, { status: "sent", sentAt: Date.now(), error: undefined, agent, model: model ?? undefined });
   const opts = {
     bin,
@@ -356,13 +433,12 @@ async function maybeSend() {
       broadcast("run", runPayload());
     },
   };
-  const lean = agent === "opencode" && !!modelsFor("opencode").find((m) => m.id === model)?.local;
   const noteTitle = ready[0].text.replace(/\s+/g, " ").slice(0, 60);
   const r =
     agent === "opencode"
       ? oc.run({ ...opts, model, lean, extraEnv: ocEnv, title: noteTitle })
       : agent === "antigravity"
-      ? agy.run({ ...opts, model, title: noteTitle })
+      ? agy.run({ ...opts, model, unsafe: !!settings.agyAutoApprove, title: noteTitle })
       : claude.run(opts);
   run.active = { agent, stop: r.stop, sessionId: resumeId, startedAt: Date.now(), noteIds: ready.map((n) => n.id) };
   run.last = null;
@@ -400,10 +476,18 @@ async function addNote(body) {
   if (time != null && r && [r.x, r.y, r.w, r.h, r.fw, r.fh].every((v) => Number.isFinite(v))) {
     note.region = { x: r.x, y: r.y, w: r.w, h: r.h, fw: r.fw, fh: r.fh };
     if (Array.isArray(body.marks)) {
+      const cleanPts = (arr) => (Array.isArray(arr) ? arr.slice(0, 600).filter((p) => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1])).map(([x, y]) => [x, y]) : []);
       note.marks = body.marks
         .slice(0, 12)
-        .map((st) => (Array.isArray(st) ? st.slice(0, 600).filter((p) => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1])).map(([x, y]) => [x, y]) : []))
-        .filter((st) => st.length > 1);
+        .map((st) => {
+          if (st && !Array.isArray(st) && Array.isArray(st.points)) {
+            const pts = cleanPts(st.points);
+            return pts.length > 1 ? { kind: st.kind === "arrow" ? "arrow" : "circle", points: pts } : null;
+          }
+          const pts = cleanPts(st);
+          return pts.length > 1 ? pts : null;
+        })
+        .filter(Boolean);
     }
     if (Array.isArray(body.inside)) note.inside = body.inside.filter((x) => typeof x === "string").slice(0, 8).map((x) => x.slice(0, 160));
     // And the exact lines in the code for what's inside, read now, before anything changes.
@@ -468,6 +552,7 @@ async function serveFile(req, res, file, { live = false } = {}) {
   }
   const range = /bytes=(\d*)-(\d*)/.exec(req.headers.range ?? "");
   const headers = { "content-type": type, "accept-ranges": "bytes", "cache-control": "no-cache", "x-content-type-options": "nosniff" };
+  if (type === "image/svg+xml") headers["content-security-policy"] = "default-src 'none'; sandbox";
   if (range && (range[1] || range[2])) {
     let start = range[1] ? Number(range[1]) : Math.max(0, s.size - Number(range[2]));
     let end = range[1] && range[2] ? Number(range[2]) : s.size - 1;
@@ -500,6 +585,14 @@ async function serveProject(req, res, url) {
   const file = safeJoin(ROOT, rel);
   if (!file || !isServable(rel)) return send(res, 403, "Forbidden", "text/plain");
   return serveFile(req, res, file, { live: url.searchParams.get("live") === "1" });
+}
+
+function validRelPath(rel, extRe = null) {
+  const raw = String(rel ?? "").trim().replace(/\\/g, "/");
+  if (!raw || path.isAbsolute(raw)) return null;
+  if (!safeJoin(ROOT, raw)) return null;
+  if (extRe && !extRe.test(raw)) return null;
+  return raw;
 }
 
 async function handle(req, res) {
@@ -536,8 +629,12 @@ async function handle(req, res) {
   if (p === "/_lite/runtime.js" || p === "/_lite/bridge.js" || p.startsWith("/p/")) return serveProject(req, res, url);
 
   if (!p.startsWith("/api/")) return send(res, 404, "Not found", "text/plain");
-  // Everything below needs the key this window was given, so no other web page can send Claude anything.
-  if ((req.headers["x-lite-token"] ?? url.searchParams.get("t")) !== TOKEN) return send(res, 403, { error: "Open the window from the address the tool printed." });
+  // Everything below needs the key this window was given, so no other web page can send anything.
+  // EventSource cannot set custom headers so ?t= is accepted strictly on /api/events.
+  const token = p === "/api/events" ? (req.headers["x-lite-token"] ?? url.searchParams.get("t")) : req.headers["x-lite-token"];
+  if (token !== TOKEN) return send(res, 403, { error: "Open the window from the address the tool printed." });
+  const fetchSite = String(req.headers["sec-fetch-site"] ?? "").toLowerCase();
+  if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") return send(res, 403, { error: "Cross-site request blocked." });
   if (req.method === "POST" && req.headers.origin && !ORIGINS().includes(req.headers.origin)) return send(res, 403, { error: "Wrong origin." });
 
   if (p === "/api/events") {
@@ -618,26 +715,47 @@ async function handle(req, res) {
       }
     }
     if (typeof body.model === "string" && modelsFor(settings.agent).some((m) => m.id === body.model)) settings.model = body.model;
+    if (typeof body.agyAutoApprove === "boolean") settings.agyAutoApprove = body.agyAutoApprove;
     void saveSettings();
     broadcast("settings", settingsPayload());
     return send(res, 200, { ok: true });
   }
+  if (p === "/api/project/select") {
+    const video = validRelPath(body.video, VIDEO_EXT);
+    if (!video) return send(res, 400, { error: "Invalid video path." });
+    edl = await loadEdl(ROOT, video);
+    edlVersions = await loadEdlVersions(ROOT, video);
+    analysis = await loadAnalysis(ROOT, video);
+    broadcast("edl", edl);
+    broadcast("versions", edlVersions.map(({ id, name, label, createdAt, diff }) => ({ id, name, label, createdAt, diff })));
+    broadcast("history", historyPayload());
+    broadcast("analysis", analysis ? { video: analysis.video, duration: analysis.duration, heatmap: analysis.heatmap } : null);
+    return send(res, 200, { ok: true, edl, history: historyPayload() });
+  }
   if (p === "/api/edl/range") {
-    const video = String(body.video ?? edl?.video ?? project.videos[0]?.path ?? "");
+    if (body.video !== undefined && !validRelPath(body.video, VIDEO_EXT)) return send(res, 400, { error: "Invalid video path." });
+    const video = validRelPath(body.video ?? edl?.video ?? project.videos[0]?.path ?? "", VIDEO_EXT);
     const dur = Number(body.duration) || edl?.duration || 0;
     if (!video || !dur) return send(res, 400, { error: "No active video." });
     if (!edl || edl.video !== video) edl = initEdl(video, dur);
     pushUndo(edl);
     edl = applyRangeAction(edl, body.start, body.end, body.action, body.speed, body.label);
-    await saveEdl(ROOT, edl);
+    await persistEdl(edl);
     broadcast("edl", edl);
     broadcast("history", historyPayload());
     return send(res, 200, { ok: true, edl });
   }
   if (p === "/api/edl/overlay") {
-    const video = String(body.video ?? edl?.video ?? project.videos[0]?.path ?? "");
+    if (body.video !== undefined && !validRelPath(body.video, VIDEO_EXT)) return send(res, 400, { error: "Invalid video path." });
+    const video = validRelPath(body.video ?? edl?.video ?? project.videos[0]?.path ?? "", VIDEO_EXT);
     const dur = Number(body.duration) || edl?.duration || 0;
     if (!video || !dur) return send(res, 400, { error: "No active video." });
+    if (body.path !== undefined) {
+      const ovlCheck = validRelPath(body.path);
+      if (!ovlCheck || !(OVERLAY_EXT.test(ovlCheck) || VIDEO_EXT.test(ovlCheck))) {
+        return send(res, 400, { error: "Invalid overlay asset path." });
+      }
+    }
     if (!edl || edl.video !== video) edl = initEdl(video, dur);
     edl.overlays = edl.overlays ?? [];
     if (body.removeId) {
@@ -650,9 +768,19 @@ async function handle(req, res) {
         target.time = Math.max(0, Math.min(dur, Number(body.time)));
         edl.overlays.sort((a, b) => a.time - b.time);
       }
+    } else if (body.updateId) {
+      const target = edl.overlays.find((x) => x.id === body.updateId);
+      if (target) {
+        pushUndo(edl);
+        if (Number.isFinite(body.time)) target.time = Math.max(0, Math.min(dur, Number(body.time)));
+        if (Number.isFinite(body.duration)) target.duration = Math.max(0.5, Math.min(dur, Number(body.duration)));
+        if (["top-left", "top-right", "bottom-left", "bottom-right", "center", "full"].includes(body.position)) target.position = body.position;
+        if (Number.isFinite(body.scale)) target.scale = Math.max(0.1, Math.min(1, Number(body.scale)));
+        edl.overlays.sort((a, b) => a.time - b.time);
+      }
     } else if (body.path && Number.isFinite(body.time)) {
       pushUndo(edl);
-      const ovlPath = String(body.path);
+      const ovlPath = validRelPath(body.path);
       const ovlDur = Math.max(0.5, Math.min(dur, Number(body.clipDuration) || 4));
       edl.overlays.push({
         id: `o${Date.now().toString(36)}${randomBytes(2).toString("hex")}`,
@@ -660,36 +788,43 @@ async function handle(req, res) {
         duration: ovlDur,
         path: ovlPath,
         label: body.label || path.basename(ovlPath),
+        position: ["top-left", "top-right", "bottom-left", "bottom-right", "center", "full"].includes(body.position) ? body.position : "top-right",
+        scale: Number.isFinite(body.scale) ? Math.max(0.1, Math.min(1, Number(body.scale))) : undefined,
         kind: /\.gif$/i.test(ovlPath) ? "gif" : /\.(mp4|mov|webm|m4v)$/i.test(ovlPath) ? "video" : "image",
       });
       edl.overlays.sort((a, b) => a.time - b.time);
     }
-    await saveEdl(ROOT, edl);
+    await persistEdl(edl);
     broadcast("edl", edl);
     broadcast("history", historyPayload());
     return send(res, 200, { ok: true, edl });
   }
   if (p === "/api/edl/reset") {
-    const video = String(body.video ?? edl?.video ?? project.videos[0]?.path ?? "");
+    if (body.video !== undefined && !validRelPath(body.video, VIDEO_EXT)) return send(res, 400, { error: "Invalid video path." });
+    const video = validRelPath(body.video ?? edl?.video ?? project.videos[0]?.path ?? "", VIDEO_EXT);
     const dur = Number(body.duration) || edl?.duration || 0;
     pushUndo(edl);
-    edl = video && dur ? await saveEdl(ROOT, initEdl(video, dur)) : null;
+    edl = video && dur ? await persistEdl(initEdl(video, dur)) : null;
     broadcast("edl", edl);
     broadcast("history", historyPayload());
     return send(res, 200, { ok: true, edl });
   }
   if (p === "/api/edl/undo") {
-    if (!undoStack.length) return send(res, 200, { ok: false, edl, history: historyPayload() });
-    if (edl) redoStack.push(JSON.parse(JSON.stringify(edl)));
-    edl = await saveEdl(ROOT, undoStack.pop());
+    const u = curUndo();
+    const r = curRedo();
+    if (!u.length) return send(res, 200, { ok: false, edl, history: historyPayload() });
+    if (edl) r.push(JSON.parse(JSON.stringify(edl)));
+    edl = await persistEdl(u.pop());
     broadcast("edl", edl);
     broadcast("history", historyPayload());
     return send(res, 200, { ok: true, edl, history: historyPayload() });
   }
   if (p === "/api/edl/redo") {
-    if (!redoStack.length) return send(res, 200, { ok: false, edl, history: historyPayload() });
-    if (edl) undoStack.push(JSON.parse(JSON.stringify(edl)));
-    edl = await saveEdl(ROOT, redoStack.pop());
+    const u = curUndo();
+    const r = curRedo();
+    if (!r.length) return send(res, 200, { ok: false, edl, history: historyPayload() });
+    if (edl) u.push(JSON.parse(JSON.stringify(edl)));
+    edl = await persistEdl(r.pop());
     broadcast("edl", edl);
     broadcast("history", historyPayload());
     return send(res, 200, { ok: true, edl, history: historyPayload() });
@@ -707,13 +842,14 @@ async function handle(req, res) {
     const v = edlVersions.find((x) => x.id === body.id);
     if (!v) return send(res, 404, { error: "Version not found." });
     pushUndo(edl);
-    edl = await saveEdl(ROOT, v.edl);
+    edl = await persistEdl(v.edl);
     broadcast("edl", edl);
     broadcast("history", historyPayload());
     return send(res, 200, { ok: true, edl });
   }
   if (p === "/api/checks") {
-    const video = String(body.video ?? edl?.video ?? project.videos[0]?.path ?? "");
+    if (body.video !== undefined && !validRelPath(body.video, VIDEO_EXT)) return send(res, 400, { error: "Invalid video path." });
+    const video = validRelPath(body.video ?? edl?.video ?? project.videos[0]?.path ?? "", VIDEO_EXT) ?? "";
     const dur = Number(body.duration) || edl?.duration || analysis?.duration || 0;
     return send(res, 200, runChecks({ video, duration: dur, edl, analysis }));
   }
@@ -724,7 +860,8 @@ async function handle(req, res) {
     return send(res, 200, { ok: true, picture });
   }
   if (p === "/api/thumbs/extract") {
-    const video = String(body.video ?? edl?.video ?? project.videos[0]?.path ?? "");
+    if (body.video !== undefined && !validRelPath(body.video, VIDEO_EXT)) return send(res, 400, { error: "Invalid video path." });
+    const video = validRelPath(body.video ?? edl?.video ?? project.videos[0]?.path ?? "", VIDEO_EXT);
     if (!video) return send(res, 400, { error: "No video selected." });
     const cands = await extractCandidateFrames(ROOT, video, analysis, 6);
     const all = await listThumbs(ROOT);
@@ -760,16 +897,24 @@ async function handle(req, res) {
     return send(res, 200, { ok: true, saved, audioFiles: list });
   }
   if (p === "/api/audio/tts") {
-    const saved = await generateLocalTts(ROOT, body.text, body.rate);
-    const list = await listAudio(ROOT);
-    broadcast("audio", list);
-    return send(res, 200, { ok: true, saved, audioFiles: list });
+    try {
+      const saved = await generateLocalTts(ROOT, body.text, body.rate);
+      const list = await listAudio(ROOT);
+      broadcast("audio", list);
+      return send(res, 200, { ok: true, saved, audioFiles: list });
+    } catch (e) {
+      return send(res, 400, { error: e.message });
+    }
   }
   if (p === "/api/audio/import-url") {
-    const saved = await importAudioFromUrl(ROOT, body.url, body.label);
-    const list = await listAudio(ROOT);
-    broadcast("audio", list);
-    return send(res, 200, { ok: true, saved, audioFiles: list });
+    try {
+      const saved = await importAudioFromUrl(ROOT, body.url, body.label);
+      const list = await listAudio(ROOT);
+      broadcast("audio", list);
+      return send(res, 200, { ok: true, saved, audioFiles: list });
+    } catch (e) {
+      return send(res, 400, { error: e.message });
+    }
   }
   if (p === "/api/audio/myinstants") {
     const items = await searchMyInstants(body.query);
@@ -783,26 +928,53 @@ async function handle(req, res) {
     return send(res, 200, { ok: true, saved, overlayFiles: list });
   }
   if (p === "/api/overlays/import-url") {
-    const saved = await importOverlayFromUrl(ROOT, body.url, body.label);
-    const list = await listOverlays(ROOT);
-    broadcast("overlays", list);
-    return send(res, 200, { ok: true, saved, overlayFiles: list });
+    try {
+      const saved = await importOverlayFromUrl(ROOT, body.url, body.label);
+      const list = await listOverlays(ROOT);
+      broadcast("overlays", list);
+      return send(res, 200, { ok: true, saved, overlayFiles: list });
+    } catch (e) {
+      return send(res, 400, { error: e.message });
+    }
   }
   if (p === "/api/overlays/starter") {
-    const saved = await createStarterOverlay(ROOT, body.id);
-    const list = await listOverlays(ROOT);
-    broadcast("overlays", list);
-    return send(res, 200, { ok: true, saved, overlayFiles: list });
+    try {
+      const saved = await createStarterOverlay(ROOT, body.id, body.picture);
+      const list = await listOverlays(ROOT);
+      broadcast("overlays", list);
+      return send(res, 200, { ok: true, saved, overlayFiles: list });
+    } catch (e) {
+      return send(res, 400, { error: e.message });
+    }
   }
   if (p === "/api/overlays/search") {
     const items = await searchMemesAndGifs({ query: body.query, tag: body.tag, giphyKey: body.giphyKey });
     return send(res, 200, { ok: true, items });
   }
   if (p === "/api/autopilot/scan") {
-    return send(res, 200, { ok: true, files: await scanWatchFolder(String(body.folder || ROOT)) });
+    const folderPath = path.resolve(String(body.folder || ROOT));
+    const st = await stat(folderPath).catch(() => null);
+    if (!st?.isDirectory()) return send(res, 400, { error: "Watch folder does not exist." });
+    return send(res, 200, { ok: true, files: await scanWatchFolder(folderPath) });
   }
   if (p === "/api/autopilot/start") {
-    return send(res, 200, { ok: true, autopilot: autopilot.enqueue(Array.isArray(body.items) ? body.items : []) });
+    const rawItems = Array.isArray(body.items) ? body.items : [];
+    const cleanItems = [];
+    for (const it of rawItems.slice(0, 40)) {
+      const vid = String(it?.video ?? "").trim();
+      if (!vid || !VIDEO_EXT.test(vid)) continue;
+      const fullVid = path.isAbsolute(vid) ? path.resolve(vid) : safeJoin(ROOT, vid);
+      if (!fullVid) continue;
+      const st = await stat(fullVid).catch(() => null);
+      if (!st?.isFile()) continue;
+      cleanItems.push({
+        ...it,
+        video: fullVid,
+        outputName: it.outputName ? path.basename(String(it.outputName).replace(/[<>:"/\\|?*]+/g, "_")).replace(/^\.+/, "") : undefined,
+      });
+    }
+    if (!cleanItems.length) return send(res, 400, { error: "No valid video files provided for Autopilot." });
+    return send(res, 200, { ok: true, autopilot: autopilot.enqueue(cleanItems) });
   }
   if (p === "/api/autopilot/stop") {
     return send(res, 200, { ok: true, autopilot: autopilot.stop() });
@@ -823,9 +995,12 @@ async function handle(req, res) {
     return send(res, 200, { ok: true, ...resKit });
   }
   if (p === "/api/edl/sfx") {
-    const video = String(body.video ?? edl?.video ?? project.videos[0]?.path ?? "");
+    if (body.video !== undefined && !validRelPath(body.video, VIDEO_EXT)) return send(res, 400, { error: "Invalid video path." });
+    const video = validRelPath(body.video ?? edl?.video ?? project.videos[0]?.path ?? "", VIDEO_EXT);
     const dur = Number(body.duration) || edl?.duration || 0;
     if (!video || !dur) return send(res, 400, { error: "No active video." });
+    const cleanFilePath = body.filePath !== undefined && body.filePath !== null ? validRelPath(body.filePath, AUDIO_EXT) : null;
+    if (body.filePath && !cleanFilePath) return send(res, 400, { error: "Invalid audio asset path." });
     if (!edl || edl.video !== video) edl = initEdl(video, dur);
     edl.sfx = edl.sfx ?? [];
     if (body.removeId) {
@@ -838,62 +1013,36 @@ async function handle(req, res) {
         target.time = Math.max(0, Math.min(dur, Number(body.time)));
         edl.sfx.sort((a, b) => a.time - b.time);
       }
-    } else if ((SFX_PRESETS[body.preset] || resolveSoundFile(body.preset) || body.filePath) && Number.isFinite(body.time)) {
+    } else if (body.updateId) {
+      const target = edl.sfx.find((x) => x.id === body.updateId);
+      if (target) {
+        pushUndo(edl);
+        if (Number.isFinite(body.time)) target.time = Math.max(0, Math.min(dur, Number(body.time)));
+        if (Number.isFinite(body.volume)) target.volume = Math.max(0.05, Math.min(2, Number(body.volume)));
+        edl.sfx.sort((a, b) => a.time - b.time);
+      }
+    } else if ((SFX_PRESETS[body.preset] || resolveSoundFile(body.preset) || cleanFilePath) && Number.isFinite(body.time)) {
       pushUndo(edl);
       edl.sfx.push({
         id: `x${Date.now().toString(36)}${randomBytes(2).toString("hex")}`,
         time: Math.max(0, Math.min(dur, Number(body.time))),
         preset: body.preset || null,
-        filePath: body.filePath || null,
+        filePath: cleanFilePath || null,
         volume: Number(body.volume) || 0.9,
         label: body.label || SFX_PRESETS[body.preset]?.label || String(body.preset).replace(/^pack:/, "") || "Audio",
       });
       edl.sfx.sort((a, b) => a.time - b.time);
     }
-    await saveEdl(ROOT, edl);
-    broadcast("edl", edl);
-    broadcast("history", historyPayload());
-    return send(res, 200, { ok: true, edl });
-  }
-  if (p === "/api/edl/overlay") {
-    const video = String(body.video ?? edl?.video ?? project.videos[0]?.path ?? "");
-    const dur = Number(body.duration) || edl?.duration || 0;
-    if (!video || !dur) return send(res, 400, { error: "No active video." });
-    if (!edl || edl.video !== video) edl = initEdl(video, dur);
-    edl.overlays = edl.overlays ?? [];
-    if (body.removeId) {
-      pushUndo(edl);
-      edl.overlays = edl.overlays.filter((x) => x.id !== body.removeId);
-    } else if (body.moveId && Number.isFinite(body.time)) {
-      const target = edl.overlays.find((x) => x.id === body.moveId);
-      if (target) {
-        pushUndo(edl);
-        target.time = Math.max(0, Math.min(dur, Number(body.time)));
-        edl.overlays.sort((a, b) => a.time - b.time);
-      }
-    } else if (body.path && Number.isFinite(body.time)) {
-      pushUndo(edl);
-      const ovlPath = String(body.path);
-      const ovlDur = Math.max(0.5, Math.min(dur, Number(body.clipDuration) || 4));
-      edl.overlays.push({
-        id: `o${Date.now().toString(36)}${randomBytes(2).toString("hex")}`,
-        time: Math.max(0, Math.min(dur, Number(body.time))),
-        duration: ovlDur,
-        path: ovlPath,
-        label: body.label || path.basename(ovlPath),
-        kind: /\.gif$/i.test(ovlPath) ? "gif" : /\.(mp4|mov|webm|m4v)$/i.test(ovlPath) ? "video" : "image",
-      });
-      edl.overlays.sort((a, b) => a.time - b.time);
-    }
-    await saveEdl(ROOT, edl);
+    await persistEdl(edl);
     broadcast("edl", edl);
     broadcast("history", historyPayload());
     return send(res, 200, { ok: true, edl });
   }
   if (p === "/api/analyze") {
-    const video = String(body.video ?? project.videos[0]?.path ?? "");
+    if (body.video !== undefined && !validRelPath(body.video, VIDEO_EXT)) return send(res, 400, { error: "Invalid video path." });
+    const video = validRelPath(body.video ?? project.videos[0]?.path ?? "", VIDEO_EXT);
     if (!video) return send(res, 400, { error: "No video selected." });
-    if (analyzing) return send(res, 409, { error: "Analysis already running." });
+    if (analyzing || autopilot.isRunning()) return send(res, 409, { error: "Analysis/Autopilot already running." });
     analyzing = true;
     void (async () => {
       try {
@@ -910,7 +1059,7 @@ async function handle(req, res) {
             broadcast("versions", edlVersions.map(({ id, name, label, createdAt, diff }) => ({ id, name, label, createdAt, diff })));
           }
           edl = autoGenerateEdl(analysis, { targetMinutes: Number(body.targetMinutes) || 15, speedFactor: Number(body.speedFactor) || 4 });
-          await saveEdl(ROOT, edl);
+          await persistEdl(edl);
           broadcast("edl", edl);
           broadcast("history", historyPayload());
           if ((await listThumbs(ROOT)).length < 2) {
@@ -927,17 +1076,19 @@ async function handle(req, res) {
     return send(res, 200, { ok: true });
   }
   if (p === "/api/render") {
-    if (activeRender) return send(res, 409, { error: "A render is already in progress." });
-    const video = String(body.video ?? edl?.video ?? project.videos[0]?.path ?? "");
+    if (activeRender || autopilot.isRunning()) return send(res, 409, { error: "A render or Autopilot job is already in progress." });
+    if (body.video !== undefined && !validRelPath(body.video, VIDEO_EXT)) return send(res, 400, { error: "Invalid video path." });
+    const video = validRelPath(body.video ?? edl?.video ?? project.videos[0]?.path ?? "", VIDEO_EXT);
     const dur = Number(body.duration) || edl?.duration || 0;
     if (!video || !dur) return send(res, 400, { error: "No video to render." });
     if (!edl || edl.video !== video) edl = initEdl(video, dur);
     renderInfo = { active: true, stage: "Starting render", pct: 0, error: null, lastFile: null };
     broadcast("render", renderStatus());
+    const safeOptions = { ...(body.options && typeof body.options === "object" ? body.options : {}), outputDir: ROOT };
     const job = startRender({
       root: ROOT,
       edl,
-      options: body.options ?? {},
+      options: safeOptions,
       onProgress: (prog) => {
         renderInfo = { ...renderInfo, ...prog };
         broadcast("render", renderStatus());
@@ -991,7 +1142,7 @@ function listen(port) {
     server.once("error", reject);
     server.listen(port, "127.0.0.1", () => {
       server.off("error", reject);
-      resolve(port);
+      resolve(server.address().port);
     });
   });
 }

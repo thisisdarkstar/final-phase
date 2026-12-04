@@ -21,7 +21,16 @@
   let hud = null;
   let drag = null;
 
+  function ensureSelectionCss() {
+    if (document.getElementById("fp-bridge-style")) return;
+    const st = document.createElement("style");
+    st.id = "fp-bridge-style";
+    st.textContent = `[data-fp-selected="1"] { outline: 2px dashed #ff5a36 !important; outline-offset: 2px; }`;
+    document.head?.appendChild(st);
+  }
+
   function ensureHud() {
+    ensureSelectionCss();
     if (hud) return hud;
     hud = document.createElement("div");
     hud.style.cssText = "position:fixed;left:16px;top:16px;z-index:2147483647;background:#141418;color:#fff;border:1px solid #333;border-radius:10px;padding:10px 12px;font:12px/1.4 system-ui,sans-serif;display:none;gap:8px;align-items:center;box-shadow:0 12px 32px rgba(0,0,0,0.5)";
@@ -50,9 +59,9 @@
     if (!el || el === document.documentElement || el === document.body) return;
     e.preventDefault();
     e.stopPropagation();
-    if (selected) selected.style.outline = "";
+    if (selected) selected.removeAttribute("data-fp-selected");
     selected = el;
-    selected.style.outline = "2px dashed #ff5a36";
+    selected.setAttribute("data-fp-selected", "1");
     const h = ensureHud();
     h.style.display = "flex";
     h.querySelector("#fp-sel").textContent = describe(el);
@@ -78,7 +87,7 @@
     if (d.type === "hand-edit") {
       handEnabled = !!d.enabled;
       if (!handEnabled) {
-        if (selected) selected.style.outline = "";
+        if (selected) selected.removeAttribute("data-fp-selected");
         selected = null;
         if (hud) hud.style.display = "none";
       }

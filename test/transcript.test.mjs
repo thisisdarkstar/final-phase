@@ -88,6 +88,8 @@ test("the message Claude gets for notes", () => {
   assert.match(two, /1\. The user wrote:\na/);
   assert.match(two, /2\. At 0:02\.0 \(2\.00 s\) in renders\/v\.mp4/);
   assert.equal(clock(65.25), "1:05.3");
+  const withCtx = buildMessage([{ text: "cut intro", time: 5, source: "v.mp4" }], { context: "[Studio Project Context]\nActive EDL" });
+  assert.match(withCtx, /\[Studio Project Context\]/);
 });
 
 test("files are only served from inside the project", () => {

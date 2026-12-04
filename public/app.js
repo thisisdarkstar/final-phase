@@ -53,7 +53,7 @@ const S = {
   settings: { agent: "claude", model: null, models: [], agents: {} },
   edl: null, edlVersions: [], analysis: null, sfxPresets: [], render: { active: false, pct: 0, stage: "" },
   thumbs: [], scripts: [], research: [], audioFiles: [], overlayFiles: [], starterOverlays: [], projectOverlays: [], projectAudio: [], kits: [], externalStyles: [], autopilot: { running: false, queue: [] },
-  rangeIn: null, rangeOut: null, edlPreview: true, handEdit: false,
+  rangeIn: null, rangeOut: null, selectedClip: null, edlPreview: true, handEdit: false,
   tool: "circle", snap: true, loop: false, rate: 1,
 };
 
@@ -185,18 +185,41 @@ function mountSource({ keepTime = true } = {}) {
   renderComposer();
 }
 
-// ---- Web Audio procedural SFX preview (matches render.mjs presets) ----
+/* ---- Web Audio + Placed Audio File Preview ---- */
 let audioCtx = null;
 const sfxLastPlayed = new Map();
-function playSfxPreset(preset) {
+const activeSfxAudios = new Set();
+function stopActiveSfx() {
+  for (const a of activeSfxAudios) {
+    try { a.pause(); a.currentTime = 0; } catch {}
+  }
+  activeSfxAudios.clear();
+}
+function playAudioUrl(url, volume = 0.9) {
+  try {
+    const a = new Audio(url);
+    a.volume = Math.max(0, Math.min(1, Number(volume) || 0.9));
+    activeSfxAudios.add(a);
+    const cleanup = () => activeSfxAudios.delete(a);
+    a.addEventListener("ended", cleanup, { once: true });
+    a.addEventListener("error", cleanup, { once: true });
+    void a.play().catch(cleanup);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function playSfxItem(fx) {
+  if (!fx) return;
+  if (typeof fx === "string") return playSfxPreset(fx);
+  if (fx.filePath) return playAudioUrl(`/p/${encPath(fx.filePath)}`, fx.volume ?? 0.9);
+  return playSfxPreset(fx.preset, fx.volume ?? 0.85);
+}
+function playSfxPreset(preset, volume = 0.85) {
+  if (!preset) return;
   const item = (S.sfxPresets ?? []).find((x) => x.id === preset);
   if (item?.url) {
-    try {
-      const a = new Audio(item.url);
-      a.volume = 0.85;
-      void a.play();
-      return;
-    } catch {}
+    if (playAudioUrl(item.url, volume)) return;
   }
   try {
     audioCtx ??= new (window.AudioContext || window.webkitAudioContext)();
@@ -256,7 +279,7 @@ function applyEdlPlayback() {
     for (const fx of S.edl.sfx ?? []) {
       if (Math.abs(t - fx.time) < 0.12 && (Date.now() - (sfxLastPlayed.get(fx.id) ?? 0)) > 1500) {
         sfxLastPlayed.set(fx.id, Date.now());
-        if (!S.muted) playSfxPreset(fx.preset);
+        if (!S.muted) playSfxItem(fx);
       }
     }
     const seg = S.edl.segments?.find((s) => t >= s.start - 0.05 && t < s.end);
@@ -370,12 +393,14 @@ function play() {
 function pause() {
   if (S.video) S.video.pause();
   else if (S.frame) control("pause");
+  stopActiveSfx();
   S.playing = false;
   renderTransport();
   renderComposer();
 }
 function seek(t, mode = "commit") {
   t = Math.max(0, Math.min(S.dur || 0, t));
+  stopActiveSfx();
   // A circle belongs to the frame it was drawn on.
   if (S.marks.length && S.marksAt != null && Math.abs(t - S.marksAt) > 0.0005) clearMarks();
   S.t = t;
@@ -432,12 +457,14 @@ function layoutMarks() {
   marksCanvas.height = Math.max(1, Math.round(r.h * dpr));
   drawMarks();
 }
-/** Draws circles (lists of [x, y] from 0 to 1 across the picture) at any size: on screen, and on the picture sent. */
+/** Draws circles/arrows (either bare point arrays or { kind, points }) at any size. */
+const markPts = (st) => (Array.isArray(st) ? st : Array.isArray(st?.points) ? st.points : []);
 function paintStrokes(ctx, strokes, w, h, dim = false) {
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
   const lw = Math.max(3, w * 0.0045);
-  for (const pts of strokes) {
+  for (const st of strokes) {
+    const pts = markPts(st);
     if (pts.length < 2) continue;
     ctx.beginPath();
     pts.forEach(([x, y], i) => (i ? ctx.lineTo(x * w, y * h) : ctx.moveTo(x * w, y * h)));
@@ -493,14 +520,14 @@ marksCanvas.addEventListener("pointerdown", (e) => {
   if (S.marksSent) S.marks = [];
   S.marksSent = false;
   S.marksAt = S.t;
-  stroke = [toPoint(e)];
+  stroke = { kind: S.tool === "arrow" ? "arrow" : "circle", points: [toPoint(e)] };
   marksCanvas.setPointerCapture(e.pointerId);
   drawMarks();
 });
 marksCanvas.addEventListener("pointermove", (e) => {
   if (!stroke) return;
-  if (S.tool === "arrow") {
-    const [x0, y0] = stroke[0];
+  if (stroke.kind === "arrow") {
+    const [x0, y0] = stroke.points[0];
     const [x1, y1] = toPoint(e);
     const dx = x1 - x0, dy = y1 - y0;
     const len = Math.hypot(dx, dy) || 0.001;
@@ -508,22 +535,23 @@ marksCanvas.addEventListener("pointermove", (e) => {
     const ah = Math.min(0.04, len * 0.35);
     const ax1 = x1 - ah * (ux * 0.85 - uy * 0.5), ay1 = y1 - ah * (uy * 0.85 + ux * 0.5);
     const ax2 = x1 - ah * (ux * 0.85 + uy * 0.5), ay2 = y1 - ah * (uy * 0.85 - ux * 0.5);
-    stroke = [[x0, y0], [x1, y1], [ax1, ay1], [x1, y1], [ax2, ay2]];
-  } else if (stroke.length < 600) {
-    stroke.push(toPoint(e));
+    stroke.points = [[x0, y0], [x1, y1], [ax1, ay1], [x1, y1], [ax2, ay2]];
+  } else if (stroke.points.length < 600) {
+    stroke.points.push(toPoint(e));
   }
   drawMarks();
 });
 function endStroke() {
   if (!stroke) return;
-  let s = stroke;
+  const s = stroke;
   stroke = null;
   // A click instead of a drag: a small circle around that spot.
-  const [x0, y0] = s[0];
-  const moved = s.some(([x, y]) => Math.abs(x - x0) * S.w > 6 || Math.abs(y - y0) * S.h > 6);
+  const [x0, y0] = s.points[0];
+  const moved = s.points.some(([x, y]) => Math.abs(x - x0) * S.w > 6 || Math.abs(y - y0) * S.h > 6);
   if (!moved) {
     const r = 0.05;
-    s = Array.from({ length: 41 }, (_, i) => [x0 + (r * S.h / S.w) * Math.cos((i / 40) * 2 * Math.PI), y0 + r * Math.sin((i / 40) * 2 * Math.PI)]);
+    s.kind = "circle";
+    s.points = Array.from({ length: 41 }, (_, i) => [x0 + (r * S.h / S.w) * Math.cos((i / 40) * 2 * Math.PI), y0 + r * Math.sin((i / 40) * 2 * Math.PI)]);
   }
   S.marks.push(s);
   drawMarks();
@@ -584,7 +612,7 @@ async function composePicture() {
 function marksBox() {
   if (!S.marks.length) return null;
   let x0 = 1, y0 = 1, x1 = 0, y1 = 0;
-  for (const st of S.marks) for (const [x, y] of st) (x0 = Math.min(x0, x)), (y0 = Math.min(y0, y)), (x1 = Math.max(x1, x)), (y1 = Math.max(y1, y));
+  for (const st of S.marks) for (const [x, y] of markPts(st)) (x0 = Math.min(x0, x)), (y0 = Math.min(y0, y)), (x1 = Math.max(x1, x)), (y1 = Math.max(y1, y));
   return { x: Math.round(x0 * S.w), y: Math.round(y0 * S.h), w: Math.round((x1 - x0) * S.w), h: Math.round((y1 - y0) * S.h), fw: S.w, fh: S.h };
 }
 /** What's inside the circle in a live preview: asked of the isolated iframe, which sees its own unscaled DOM. */
@@ -631,6 +659,9 @@ function setSource(src) {
   S.dur = 0;
   mountSource({ keepTime: false });
   renderChat();
+  if (src?.type === "file" && src.path && S.edl?.video !== src.path) {
+    void api("/api/project/select", { video: src.path });
+  }
 }
 
 function renderTransport() {
@@ -659,8 +690,12 @@ function renderOverlayPreview() {
     if (box.dataset.key) { box.innerHTML = ""; box.dataset.key = ""; }
     return;
   }
-  const key = active.map((o) => o.id).join(",");
+  const lead = active[0];
+  const pos = lead.position || "top-right";
+  const key = `${active.map((o) => o.id).join(",")}:${pos}:${lead.scale || ""}`;
   box.hidden = false;
+  box.className = `ovl-preview pos-${pos}`;
+  box.style.maxWidth = lead.scale ? `${Math.round(lead.scale * 100)}%` : "";
   if (box.dataset.key === key) return;
   box.dataset.key = key;
   box.innerHTML = active
@@ -672,10 +707,12 @@ function renderOverlayPreview() {
 function renderPlayhead() {
   $("playhead").style.left = pct(S.t);
   $("playhead").style.display = S.dur > 0 ? "block" : "none";
-  document.querySelectorAll(".block[data-start]").forEach((b) => {
-    const a = Number(b.dataset.start);
-    b.classList.toggle("here", S.t >= a && S.t < a + Number(b.dataset.dur));
-  });
+  if (S.source?.type === "live") {
+    document.querySelectorAll(".block[data-start]").forEach((b) => {
+      const a = Number(b.dataset.start);
+      b.classList.toggle("here", S.t >= a && S.t < a + Number(b.dataset.dur));
+    });
+  }
   renderOverlayPreview();
 }
 
@@ -728,22 +765,23 @@ function renderTimeline() {
     const audioClipsHtml = sfxList
       .map((x) => {
         const w = x.filePath || String(x.preset || "").startsWith("pack:") ? Math.max(2, dur * 0.025) : Math.max(1.2, dur * 0.015);
-        return `<div class="tl-aud-clip" data-aud="${x.id}" style="left:${pct(x.time)};width:${pct(Math.min(dur - x.time, w))}" title="Audio: ${esc(x.label)} @ ${fmt(x.time)} (drag to move · click to remove)">♪ ${esc(x.label)}</div>`;
+        return `<div class="tl-aud-clip ${S.selectedClip?.kind === "sfx" && S.selectedClip.id === x.id ? "selected" : ""}" data-aud="${x.id}" data-t="${x.time}" style="left:${pct(x.time)};width:${pct(Math.min(dur - x.time, w))}" title="Audio: ${esc(x.label)} @ ${fmt(x.time)} (click to inspect/play · drag to move · right-click or × to remove)"><span>♪ ${esc(x.label)}</span><button type="button" class="clip-del" data-del-aud="${x.id}" title="Remove audio">×</button></div>`;
       })
       .join("");
     const ovlList = S.edl?.video === S.source.path ? S.edl.overlays ?? [] : [];
     const ovlClipsHtml = ovlList
       .map((o) => {
         const ico = o.kind === "gif" ? "GIF" : o.kind === "video" ? "PiP" : "IMG";
-        return `<div class="tl-ovl-clip" data-ovl-clip="${o.id}" style="left:${pct(o.time)};width:${pct(Math.min(dur - o.time, o.duration || 4))}" title="${ico}: ${esc(o.label)} @ ${fmt(o.time)} (drag to move · click to remove)"><span>${ico}</span> ${esc(o.label)}</div>`;
+        return `<div class="tl-ovl-clip ${S.selectedClip?.kind === "overlay" && S.selectedClip.id === o.id ? "selected" : ""}" data-ovl-clip="${o.id}" data-t="${o.time}" style="left:${pct(o.time)};width:${pct(Math.min(dur - o.time, o.duration || 4))}" title="${ico}: ${esc(o.label)} @ ${fmt(o.time)} (click to inspect · drag to move · right-click or × to remove)"><span>${ico}</span><span class="clip-lbl">${esc(o.label)}</span><button type="button" class="clip-del" data-del-ovl="${o.id}" title="Remove overlay">×</button></div>`;
       })
       .join("");
     const key = sourceKey();
     const overlayHtml = S.notes
       .filter((n) => n.time != null && n.source === key && n.marks?.length && n.time <= dur + 0.5)
       .map((n) => {
-        const icon = n.marks[0]?.kind === "arrow" ? "↗" : "⭕";
-        return `<div class="tl-ovl" data-ovl="${n.id}" style="left:${pct(n.time)}" title="Overlay @ ${fmt(n.time)}: ${esc(n.text)}">${icon}</div>`;
+        const first = n.marks[0];
+        const isArrow = first?.kind === "arrow" || (Array.isArray(first) && first.length === 5);
+        return `<div class="tl-ovl" data-ovl="${n.id}" style="left:${pct(n.time)}" title="Overlay @ ${fmt(n.time)}: ${esc(n.text)}">${isArrow ? "↗" : "⭕"}</div>`;
       })
       .join("");
     const fxHtml = segs
@@ -757,7 +795,7 @@ function renderTimeline() {
       })
       .join("");
     const sfxHtml = sfxList
-      .map((x) => `<div class="sfx-pin" data-sfx="${x.id}" style="left:${pct(x.time)}" title="SFX: ${esc(x.label)} @ ${fmt(x.time)} (drag to move · click to remove)"></div>`)
+      .map((x) => `<div class="sfx-pin" data-sfx="${x.id}" data-t="${x.time}" style="left:${pct(x.time)}" title="SFX: ${esc(x.label)} @ ${fmt(x.time)} (click to audition · drag to move · right-click to remove)"></div>`)
       .join("");
     // 5 aligned tracks matching .tl-labels: Video, Audio, Overlays, Effects, Notes
     lanes.push(`<div class="lane scenes" style="position:relative">${edlHtml}${rangeHtml}</div>`);
@@ -790,9 +828,31 @@ function renderTimeline() {
       renderTimeline();
     }),
   );
-  const bindDrag = (sel, endpoint, attr) => {
-    $("lanes").querySelectorAll(sel).forEach((el) =>
+  const removeClip = async (endpoint, id, label = "clip") => {
+    await api(endpoint, { removeId: id });
+    toast(`Removed ${label}`, "Undo", () => void api("/api/edl/undo", {}), 5000);
+  };
+  $("lanes").querySelectorAll("[data-del-aud]").forEach((b) =>
+    b.addEventListener("pointerdown", (e) => {
+      e.stopPropagation();
+      void removeClip("/api/edl/sfx", b.dataset.delAud, "audio clip");
+    }),
+  );
+  $("lanes").querySelectorAll("[data-del-ovl]").forEach((b) =>
+    b.addEventListener("pointerdown", (e) => {
+      e.stopPropagation();
+      void removeClip("/api/edl/overlay", b.dataset.delOvl, "overlay");
+    }),
+  );
+  const bindDrag = (sel, endpoint, attr, kind) => {
+    $("lanes").querySelectorAll(sel).forEach((el) => {
+      el.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        void removeClip(endpoint, el.dataset[attr], kind);
+      });
       el.addEventListener("pointerdown", (e) => {
+        if (e.button === 2 || e.target.closest?.(".clip-del")) return;
         e.stopPropagation();
         const tlRect = $("timeline").getBoundingClientRect();
         const startX = e.clientX;
@@ -817,21 +877,108 @@ function renderTimeline() {
             const t = Math.max(0, Math.min(S.dur, ((ev.clientX - tlRect.left) / tlRect.width) * S.dur));
             void api(endpoint, { moveId: id, time: t });
           } else {
-            void api(endpoint, { removeId: id });
+            S.selectedClip = { kind: endpoint === "/api/edl/overlay" ? "overlay" : "sfx", id };
+            const t = Number(el.dataset.t);
+            if (Number.isFinite(t)) {
+              pause();
+              seek(t);
+            }
+            if (endpoint === "/api/edl/sfx") {
+              const fx = (S.edl?.sfx ?? []).find((x) => x.id === id);
+              if (fx && !S.muted) playSfxItem(fx);
+            }
+            renderTimeline();
           }
         };
         el.addEventListener("pointermove", onMove);
         el.addEventListener("pointerup", onUp);
         el.addEventListener("pointercancel", onUp);
-      }),
-    );
+      });
+    });
   };
-  bindDrag(".sfx-pin", "/api/edl/sfx", "sfx");
-  bindDrag(".tl-aud-clip", "/api/edl/sfx", "aud");
-  bindDrag(".tl-ovl-clip", "/api/edl/overlay", "ovlClip");
+  bindDrag(".sfx-pin", "/api/edl/sfx", "sfx", "SFX");
+  bindDrag(".tl-aud-clip", "/api/edl/sfx", "aud", "audio clip");
+  bindDrag(".tl-ovl-clip", "/api/edl/overlay", "ovlClip", "overlay");
   renderEdlBar();
+  renderClipInspector();
   renderPins();
   renderPlayhead();
+}
+
+function renderClipInspector() {
+  const box = $("clipInspector");
+  if (!box) return;
+  if (S.source?.type !== "file" || !S.selectedClip || S.edl?.video !== S.source.path) {
+    box.hidden = true;
+    return;
+  }
+  if (S.selectedClip.kind === "overlay") {
+    const ov = (S.edl.overlays ?? []).find((o) => o.id === S.selectedClip.id);
+    if (!ov) {
+      S.selectedClip = null;
+      box.hidden = true;
+      return;
+    }
+    const posOpts = [
+      ["top-right", "Top Right"],
+      ["top-left", "Top Left"],
+      ["bottom-right", "Bottom Right"],
+      ["bottom-left", "Bottom Left"],
+      ["center", "Center"],
+      ["full", "Full Screen"],
+    ];
+    box.hidden = false;
+    box.innerHTML = `<b>Overlay: ${esc(ov.label)}</b>
+      <label>Start(s) <input type="number" step="0.5" min="0" id="ciStart" value="${ov.time.toFixed(1)}" /></label>
+      <label>Dur(s) <input type="number" step="0.5" min="0.5" max="120" id="ciDur" value="${(ov.duration || 4).toFixed(1)}" /></label>
+      <label>Pos <select id="ciPos">${posOpts.map(([v, l]) => `<option value="${v}" ${(ov.position || "top-right") === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+      <label>Scale <input type="range" min="15" max="100" id="ciScale" value="${Math.round((ov.scale || 0.26) * 100)}" /></label>
+      <span class="spacer"></span>
+      <button type="button" class="btn ghost sm danger" id="ciDelBtn">Delete</button>
+      <button type="button" class="icon-btn" id="ciCloseBtn" title="Close">✕</button>`;
+    enhanceAllSelects();
+    const saveOvl = () =>
+      void api("/api/edl/overlay", {
+        updateId: ov.id,
+        time: Number($("ciStart").value),
+        duration: Number($("ciDur").value),
+        position: $("ciPos").value,
+        scale: Number($("ciScale").value) / 100,
+      });
+    $("ciStart")?.addEventListener("change", saveOvl);
+    $("ciDur")?.addEventListener("change", saveOvl);
+    $("ciPos")?.addEventListener("change", saveOvl);
+    $("ciScale")?.addEventListener("change", saveOvl);
+    $("ciDelBtn")?.addEventListener("click", () => {
+      S.selectedClip = null;
+      void api("/api/edl/overlay", { removeId: ov.id });
+    });
+    $("ciCloseBtn")?.addEventListener("click", () => ((S.selectedClip = null), renderClipInspector(), renderTimeline()));
+    return;
+  }
+  const fx = (S.edl.sfx ?? []).find((x) => x.id === S.selectedClip.id);
+  if (!fx) {
+    S.selectedClip = null;
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  box.innerHTML = `<b>Audio: ${esc(fx.label)}</b>
+    <label>Start(s) <input type="number" step="0.2" min="0" id="ciStart" value="${fx.time.toFixed(1)}" /></label>
+    <label>Vol <input type="range" min="10" max="150" id="ciVol" value="${Math.round((fx.volume ?? 0.9) * 100)}" /></label>
+    <button type="button" class="btn ghost sm" id="ciPlayBtn">▶ Preview</button>
+    <span class="spacer"></span>
+    <button type="button" class="btn ghost sm danger" id="ciDelBtn">Delete</button>
+    <button type="button" class="icon-btn" id="ciCloseBtn" title="Close">✕</button>`;
+  const saveFx = () => void api("/api/edl/sfx", { updateId: fx.id, time: Number($("ciStart").value), volume: Number($("ciVol").value) / 100 });
+  $("ciStart")?.addEventListener("change", saveFx);
+  $("ciVol")?.addEventListener("change", saveFx);
+  $("ciPlayBtn")?.addEventListener("click", () => playSfxItem(fx));
+  $("ciDelBtn")?.addEventListener("click", () => {
+    S.selectedClip = null;
+    void api("/api/edl/sfx", { removeId: fx.id });
+  });
+  $("ciCloseBtn")?.addEventListener("click", () => ((S.selectedClip = null), renderClipInspector(), renderTimeline()));
 }
 
 function renderEdlBar() {
@@ -1203,7 +1350,7 @@ function renderAi() {
     const list = rawList.length ? rawList : current ? [{ id: current, name: current, pro: true, image: true }] : [];
     modelSel = `<select id="modelPick" title="The Gemini model Antigravity uses for your next note">${list
       .map((m) => `<option value="${esc(m.id)}" ${m.id === current ? "selected" : ""}>${esc(m.name)} · sees pictures</option>`)
-      .join("")}</select><span class="free">PRO PLAN</span>`;
+      .join("")}</select><span class="free">PRO PLAN</span><label class="agy-perm" title="Allow Antigravity to run terminal/FFmpeg commands unattended (--dangerously-skip-permissions); leave unchecked for accept-edits mode."><input type="checkbox" id="agyPermChk" ${st.agyAutoApprove ? "checked" : ""} /> Auto-approve cmds</label>`;
     why = "Runs via your Antigravity / Google Pro login.";
   } else if (agent === "opencode") {
     const current = st.model ?? S.session.model;
@@ -1223,6 +1370,7 @@ function renderAi() {
   row.innerHTML = `<label>AI</label>${agentSel}${modelSel}${why ? `<span class="why">${esc(why)}</span>` : ""}`;
   $("agentPick")?.addEventListener("change", (e) => api("/api/settings", { agent: e.target.value }));
   $("modelPick")?.addEventListener("change", (e) => api("/api/settings", { model: e.target.value }));
+  $("agyPermChk")?.addEventListener("change", (e) => api("/api/settings", { agyAutoApprove: e.target.checked }));
   enhanceAllSelects();
 }
 
@@ -2117,6 +2265,7 @@ $("ttsGenBtn").addEventListener("click", async () => {
 });
 $("audioUploadInput").addEventListener("change", (e) => {
   const f = e.target.files?.[0];
+  e.target.value = "";
   if (!f) return;
   const r = new FileReader();
   r.onload = async () => {
@@ -2337,6 +2486,7 @@ document.querySelectorAll("#ovlTabs .scat").forEach((b) =>
 );
 $("ovlUploadInput")?.addEventListener("change", (e) => {
   const f = e.target.files?.[0];
+  e.target.value = "";
   if (!f) return;
   const r = new FileReader();
   r.onload = async () => {
@@ -2360,6 +2510,29 @@ $("ovlUrlBtn")?.addEventListener("click", async () => {
 });
 function starterOvlSvg(p) {
   return `<svg viewBox="0 0 420 120" xmlns="http://www.w3.org/2000/svg"><rect x="8" y="10" width="404" height="100" rx="22" fill="${p.bg}" stroke="${p.stroke}" stroke-width="5"/><text x="210" y="75" text-anchor="middle" font-family="Impact,sans-serif" font-size="44" font-weight="900" fill="${p.fg}">${esc(p.text)}</text></svg>`;
+}
+function renderStarterOvlPng(p) {
+  try {
+    const c = document.createElement("canvas");
+    c.width = 420;
+    c.height = 120;
+    const ctx = c.getContext("2d");
+    ctx.fillStyle = p.bg;
+    ctx.beginPath();
+    ctx.roundRect(8, 10, 404, 100, 22);
+    ctx.fill();
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = p.stroke;
+    ctx.stroke();
+    ctx.font = "900 44px Impact, 'Archivo Black', sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = p.fg;
+    ctx.fillText(p.text, 210, 63);
+    return c.toDataURL("image/png");
+  } catch {
+    return null;
+  }
 }
 function renderOverlaysView() {
   const sEl = $("starterOvlList");
@@ -2386,7 +2559,9 @@ function renderOverlaysView() {
       b.addEventListener("click", async () => {
         b.disabled = true;
         try {
-          const res = await api("/api/overlays/starter", { id: b.dataset.addStarterOvl });
+          const p = (S.starterOverlays ?? []).find((x) => x.id === b.dataset.addStarterOvl);
+          const picture = p ? renderStarterOvlPng(p) : null;
+          const res = await api("/api/overlays/starter", { id: b.dataset.addStarterOvl, picture });
           if (res.error) return toast(res.error, null, null, 3500);
           if (S.source?.type === "file" && res.saved?.path) {
             await api("/api/edl/overlay", { video: S.source.path, duration: S.dur, time: S.t, path: res.saved.path, label: res.saved.title || res.saved.name });
@@ -2568,13 +2743,16 @@ function renderKits() {
       if (!k) return;
       const a = document.createElement("a");
       a.download = `${k.id}.json`;
-      a.href = URL.createObjectURL(new Blob([JSON.stringify(k, null, 2)], { type: "application/json" }));
+      const url = URL.createObjectURL(new Blob([JSON.stringify(k, null, 2)], { type: "application/json" }));
+      a.href = url;
       a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     }),
   );
 }
 $("importKitInput")?.addEventListener("change", (e) => {
   const f = e.target.files?.[0];
+  e.target.value = "";
   if (!f) return;
   f.text().then(async (txt) => {
     try {
@@ -2585,11 +2763,21 @@ $("importKitInput")?.addEventListener("change", (e) => {
     }
   });
 });
-$("newKitBtn")?.addEventListener("click", async () => {
-  const name = prompt("Name for your custom style kit:", "My Gaming Series Kit");
-  if (!name) return;
-  const promptRules = prompt("Style / pacing rules for AI:", "Fast gaming cuts, bold yellow captions, 4x travel speedup.") || "";
+$("newKitBtn")?.addEventListener("click", () => {
+  $("kitNameIn").value = "";
+  $("kitRulesIn").value = "";
+  $("kitModal").hidden = false;
+  $("kitNameIn")?.focus();
+});
+const closeKitModal = () => ($("kitModal").hidden = true);
+$("closeKitBtn")?.addEventListener("click", closeKitModal);
+$("cancelKitBtn")?.addEventListener("click", closeKitModal);
+$("saveKitConfirmBtn")?.addEventListener("click", async () => {
+  const name = $("kitNameIn").value.trim();
+  if (!name) return toast("Enter a kit name first.", null, null, 2500);
+  const promptRules = $("kitRulesIn").value.trim();
   await api("/api/kits/save", { kit: { name, promptRules } });
+  closeKitModal();
   toast(`Saved kit "${name}"`, null, null, 3000);
 });
 
@@ -2600,7 +2788,7 @@ function renderApFiles() {
   if (!el) return;
   el.innerHTML = apScanned.length
     ? apScanned
-        .map((f) => `<label class="ap-row"><span><input type="checkbox" class="ap-chk" value="${esc(f.name)}" checked /> ${esc(f.name)}</span><span class="meta">${(f.size / 1e6).toFixed(0)} MB</span></label>`)
+        .map((f) => `<label class="ap-row"><span><input type="checkbox" class="ap-chk" value="${esc(f.path)}" checked /> ${esc(f.name)}</span><span class="meta">${(f.size / 1e6).toFixed(0)} MB</span></label>`)
         .join("")
     : `<div class="empty-msg">Click Scan to list raw videos in the folder.</div>`;
 }
@@ -2708,7 +2896,11 @@ renderTransport();
 await load();
 connect();
 setInterval(() => {
-  renderNow();
+  const s = status();
+  const clk = document.querySelector("#nowCard .clock");
+  if (clk && s.clock) clk.textContent = s.clock;
+  const pillSpan = document.querySelector("#statusPill span:last-child");
+  if (s.tone === "work" && s.clock && pillSpan && pillSpan !== document.querySelector("#statusPill .dot")) pillSpan.textContent = s.clock;
   document.querySelectorAll(".steps li.open").forEach((li) => {
     const d = li.querySelector(".dur");
     if (d && li.dataset.ts) d.textContent = since(Date.now() - Number(li.dataset.ts));

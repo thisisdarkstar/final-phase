@@ -28,6 +28,10 @@ test("builds agy headless args with stream-json, auto-permissions, model and res
     agyArgs({ prompt: "trim intro", model: "gemini-4-hydrogen-medium", resumeId: "conv-123" }),
     ["-p", "trim intro", "--output-format", "stream-json", "--dangerously-skip-permissions", "--model", "gemini-4-hydrogen-medium", "--resume", "conv-123"],
   );
+  assert.deepEqual(
+    agyArgs({ prompt: "trim intro", model: "gemini-4-hydrogen-medium", resumeId: "conv-123", unsafe: false }),
+    ["-p", "trim intro", "--output-format", "stream-json", "--mode", "accept-edits", "--model", "gemini-4-hydrogen-medium", "--resume", "conv-123"],
+  );
 });
 
 test("translates agy stream-json tool, response, and result events", () => {
